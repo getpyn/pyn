@@ -41,23 +41,19 @@ UninstallDisplayIcon={app}\data\logo.ico
 UninstallDisplayName=PYN - Process You Need
 UninstallFilesDir={app}\data
 
-[Types]
-Name: "full"; Description: "Full Installation (CLI, Daemon & Desktop GUI)"
-Name: "compact"; Description: "Server / CLI Only (pyn.exe)"
-Name: "custom"; Description: "Custom Installation"; Flags: iscustom
-
 [Components]
-Name: "cli"; Description: "PYN Command Line Interface & Background Daemon (pyn.exe)"; Types: full compact custom; Flags: fixed
-Name: "gui"; Description: "PYN Desktop Graphical Manager (pyn-gui.exe)"; Types: full custom
+Name: "full"; Description: "Full Installation (CLI, Daemon & Desktop GUI)"; Flags: exclusive
+Name: "gui"; Description: "GUI only (PYN Desktop Manager)"; Flags: exclusive
+Name: "cli"; Description: "CLI only (Command Line Interface)"; Flags: exclusive
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a desktop shortcut for PYN Manager"; GroupDescription: "Shortcuts:"; Components: gui
+Name: "desktopicon"; Description: "Create a desktop shortcut for PYN Manager"; GroupDescription: "Shortcuts:"; Components: full gui
 
 [Files]
-; CLI & Background Daemon
-Source: "target\release\pyn.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: cli
-; Desktop GUI Executable
-Source: "target\release\pyn-gui.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: gui
+; Core CLI & Background Daemon (always installed for all editions)
+Source: "target\release\pyn.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Desktop GUI Executable (only installed for Full or GUI)
+Source: "target\release\pyn-gui.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: full gui
 ; Application icon
 Source: "logo.ico"; DestDir: "{app}\data"; Flags: ignoreversion
 
@@ -67,16 +63,25 @@ Name: "{app}\data"; Flags: uninsneveruninstall
 
 [Icons]
 ; Start Menu & Windows Search shortcut: Typing "pyn" matches and opens the GUI directly
-Name: "{autoprograms}\PYN"; Filename: "{app}\{#MyGuiExeName}"; IconFilename: "{app}\data\logo.ico"; Components: gui
-Name: "{autodesktop}\PYN"; Filename: "{app}\{#MyGuiExeName}"; IconFilename: "{app}\data\logo.ico"; Components: gui; Tasks: desktopicon
+Name: "{autoprograms}\PYN"; Filename: "{app}\{#MyGuiExeName}"; IconFilename: "{app}\data\logo.ico"; Components: full gui
+Name: "{autodesktop}\PYN"; Filename: "{app}\{#MyGuiExeName}"; IconFilename: "{app}\data\logo.ico"; Components: full gui; Tasks: desktopicon
 
 [Run]
-; Auto-install and start background daemon on completion with zero user commands required
-Filename: "{app}\{#MyAppExeName}"; Parameters: "daemon"; Flags: nowait postinstall skipifsilent; Description: "Launch PYN background daemon now"; Components: cli
+; 1. Clean up any previous service instance
+Filename: "{sys}\sc.exe"; Parameters: "stop pyn"; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "delete pyn"; Flags: runhidden
+
+; 2. Register and start background Windows Service (zero terminal windows, starts on boot)
+Filename: "{sys}\sc.exe"; Parameters: "create pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "start pyn"; Flags: runhidden
+
+; 3. Launch the desktop GUI on wizard completion (for Full or GUI)
+Filename: "{app}\{#MyGuiExeName}"; Description: "Launch PYN Manager"; Flags: nowait postinstall skipifsilent; Components: full gui
 
 [UninstallRun]
-; Stop and remove the service BEFORE files get deleted.
-Filename: "{app}\{#MyAppExeName}"; Parameters: "stop"; Flags: runhidden waituntilterminated; RunOnceId: "StopPynAll"
+; Stop and remove the Windows Service before files get deleted
+Filename: "{sys}\sc.exe"; Parameters: "stop pyn"; Flags: runhidden waituntilterminated; RunOnceId: "StopPynService"
+Filename: "{sys}\sc.exe"; Parameters: "delete pyn"; Flags: runhidden waituntilterminated; RunOnceId: "DeletePynService"
 
 [UninstallDelete]
 Type: files; Name: "{app}\{#MyAppExeName}"
@@ -118,6 +123,40 @@ begin
 
   Delete(Paths, P, Length(Path) + 1);
   RegWriteStringValue(HKEY_LOCAL_MACHINE, EnvironmentKey, 'Path', Paths);
+end;
+
+procedure InitializeWizard;
+begin
+  WizardForm.TypesCombo.Visible := False;
+  WizardForm.ComponentsList.Top := WizardForm.TypesCombo.Top;
+  WizardForm.ComponentsList.Height := WizardForm.ComponentsList.Height + WizardForm.TypesCombo.Height;
+end;
+
+procedure ComponentsListClick(Sender: TObject);
+begin
+  WizardForm.NextButton.Enabled := WizardIsComponentSelected('full') or WizardIsComponentSelected('gui') or WizardIsComponentSelected('cli');
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectComponents then
+  begin
+    WizardForm.ComponentsList.OnClick := @ComponentsListClick;
+    WizardForm.NextButton.Enabled := WizardIsComponentSelected('full') or WizardIsComponentSelected('gui') or WizardIsComponentSelected('cli');
+  end;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if CurPageID = wpSelectComponents then
+  begin
+    if (not WizardIsComponentSelected('full')) and (not WizardIsComponentSelected('gui')) and (not WizardIsComponentSelected('cli')) then
+    begin
+      MsgBox('Please select an installation option to continue.', mbError, MB_OK);
+      Result := False;
+    end;
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

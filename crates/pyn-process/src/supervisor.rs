@@ -298,9 +298,12 @@ impl Supervisor {
         Ok(())
     }
 
-    pub async fn add_project(&self, config: ProjectConfig) -> Result<(), String> {
+    pub async fn add_project(&self, mut config: ProjectConfig) -> Result<(), String> {
         let mut projects = self.projects.lock().await;
         let name = config.name.clone();
+        if config.log_file.is_none() {
+            config.log_file = Some(self.config.log_dir.join(format!("{}.log", name)));
+        }
         projects.insert(
             name.clone(),
             ManagedProject {

@@ -99,18 +99,30 @@ services:
 ### 3. Manage & Monitor
 
 ```bash
-# Check real-time process state, port, PID, memory, and uptime
-pyn status
+# List all registered projects (both running and stopped)
+pyn list
 
-# Hot-swap code with zero downtime (automatically rolls back if candidate fails health checks)
-pyn restart api
+# Add project from current folder (looks for pyn.yaml)
+pyn add .
 
-# Deploy a new Docker container tag with zero downtime
-pyn restart api --image myuser/api:v1.2.0
+# Add project directly with inline flags (no YAML needed)
+pyn add --name my-api --port 3000 --cmd "node app.js"
 
-# Start or stop projects
-pyn start [project]
-pyn stop [project]
+# Start or stop a specific project
+pyn start my-api
+pyn stop my-api
+
+# Hot-swap code with zero downtime (automatically rolls back if health checks fail)
+pyn restart my-api
+
+# Force immediate restart (bypassing connection drain)
+pyn restart my-api -f
+
+# View or stream live logs
+pyn logs my-api -f
+
+# Remove project from daemon
+pyn remove my-api
 ```
 
 ---
@@ -119,27 +131,21 @@ pyn stop [project]
 
 All CLI commands interact with the background daemon over an HMAC-authenticated local IPC channel (`127.0.0.1:46800`).
 
-### Service Controls *(Administrator / root)*
+### Project Lifecycle & Management
 
 | Command | Action |
 |---|---|
-| `pyn service install` | Register service, enable boot autostart, and configure shell tab completion |
-| `pyn service start` | Start the background daemon service |
-| `pyn service stop` | Gracefully stop the background daemon |
-| `pyn service restart` | Restart the background daemon |
-| `pyn service uninstall` | Unregister and clean up the background service |
-
-### Project Lifecycle & Deployment
-
-| Command | Action |
-|---|---|
-| `pyn status` | Display status table of all configured projects (State, PID, Port, Memory, Uptime) |
-| `pyn start [project]` | Start all projects or a specific project |
-| `pyn stop [project]` | Gracefully stop all projects or a specific project (with connection drain) |
-| `pyn restart <project>` | Zero-downtime hot-swap with automatic failure rollback |
-| `pyn restart <project> -f` | Force immediate hard kill and restart (bypassing drain) |
-| `pyn restart <project> --image <tag>` | Blue-green hot-swap to a new Docker container image |
-| `pyn daemon` | Run the PYN daemon in foreground (useful for Docker container PID 1) |
+| `pyn list [project]` | Display live table of all registered projects (Runtime, Public/Internal Ports, PID/CID, Status, Health). Filters to one project if specified. |
+| `pyn add <path>` | Register a project from a directory or YAML file (e.g. `pyn add .` or `pyn add D:\apps\api`). Requires `pyn.yaml` at that path. |
+| `pyn add --name --port` | Register a project directly via flags (`--cmd`, `--cwd`, `--health-check`) without needing a `pyn.yaml`. |
+| `pyn remove <project>` | Unregister a project from the daemon (alias `pyn rm`). |
+| `pyn start <project>` | Start a specific registered project and verify health. |
+| `pyn stop <project>` | Gracefully stop a running project with connection draining. |
+| `pyn restart <project>` | Zero-downtime hot-swap with automatic failure rollback. |
+| `pyn restart <project> -f` | Force immediate hard kill and restart (bypassing drain). |
+| `pyn restart <project> --image <tag>` | Blue-green hot-swap to a new Docker container image. |
+| `pyn logs <project>` | View stdout and stderr logs for a project (alias `pyn log`, options: `-n <lines>`, `-f` to stream). |
+| `pyn daemon` | Run the PYN daemon in foreground (useful for Docker container PID 1 or debugging). |
 
 ### Shell Autocompletion
 

@@ -63,6 +63,12 @@ pub fn get_default_state_path() -> PathBuf {
     get_pyn_data_dir().join("state.json")
 }
 
+pub fn get_pyn_projects_dir() -> PathBuf {
+    let dir = get_pyn_data_dir().join("projects");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn get_service_error_log_path() -> PathBuf {
     get_pyn_data_dir().join("service_error.log")
 }

@@ -3,15 +3,16 @@ use clap_complete::{generate, Shell};
 use colored::Colorize;
 use serde_json::json;
 use std::env;
+use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command as StdCommand;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 use pyn_core::{
-    auto_detect_project_in_dir, get_default_config_path, get_or_create_auth_token,
-    load_single_project_file, PynConfig,
+    get_default_config_path, get_default_log_dir, get_or_create_auth_token, get_pyn_projects_dir,
+    load_single_project_file, HealthCheckType, ProjectConfig, PynConfig, RegistryManager,
 };
 use pyn_ipc::ipc_call;
 
@@ -30,25 +31,69 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Show live status, ports, PID/container, and health of all projects
-    Status,
-
-    /// Start a project, or auto-detect and start the current directory
-    Start {
-        /// Project name or folder path (leave blank to auto-detect current folder)
-        target: Option<String>,
+    /// List all registered projects (both running and stopped)
+    List {
+        /// Optional project name to filter
+        project: Option<String>,
     },
 
-    /// Gracefully stop a project or all projects
+    /// Add a project from path (e.g. 'pyn add .') or directly via flags
+    Add {
+        /// Path to directory containing pyn.yaml (e.g. '.' or 'D:\apps\api')
+        path: Option<PathBuf>,
+
+        /// Project name (for flag-based registration without pyn.yaml)
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Public port to expose
+        #[arg(long)]
+        port: Option<u16>,
+
+        /// Execution command (e.g. "node app.js" or "python -m http.server {port}")
+        #[arg(long)]
+        cmd: Option<String>,
+
+        /// Working directory (defaults to current directory)
+        #[arg(long)]
+        cwd: Option<String>,
+
+        /// Health check endpoint path (defaults to "/")
+        #[arg(long)]
+        health_check: Option<String>,
+
+        /// Runtime type (e.g. "node", "python", "rust", "go", "static")
+        #[arg(long)]
+        runtime: Option<String>,
+
+        /// Docker container image (for Docker-based stacks)
+        #[arg(long)]
+        image: Option<String>,
+    },
+
+    /// Unregister a project from the daemon
+    #[command(alias = "rm")]
+    Remove {
+        /// Project name
+        project: String,
+    },
+
+    /// Start a registered project
+    Start {
+        /// Project name
+        project: String,
+    },
+
+    /// Gracefully stop a running project
     Stop {
-        /// Project name (leave blank for all)
-        project: Option<String>,
+        /// Project name
+        project: String,
     },
 
     /// Zero-downtime hot-swap restart with health-check failure rollback
     Restart {
         /// Project name
-        project: Option<String>,
+        project: String,
 
         /// Force hard restart without connection draining
         #[arg(short, long)]
@@ -59,23 +104,27 @@ enum Commands {
         image: Option<String>,
     },
 
-    /// Register a project-local pyn.yaml with the background daemon
-    Link {
-        /// Path to project directory or pyn.yaml (defaults to current folder)
-        path: Option<PathBuf>,
-    },
+    /// View stdout and stderr logs for a project
+    #[command(alias = "log")]
+    Logs {
+        /// Project name (leave blank to detect current folder)
+        project: Option<String>,
 
-    /// Unregister a project from the background daemon
-    Unlink {
-        /// Project name
-        project: String,
-    },
+        /// Number of lines to display
+        #[arg(short = 'n', long, default_value = "50")]
+        lines: usize,
 
-    /// Open the PYN Desktop Graphical Interface (GUI)
-    Ui,
+        /// Continuously stream new log output
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
 
     /// Run the PYN daemon in foreground
     Daemon,
+
+    #[cfg(windows)]
+    /// Run as Windows Service (invoked by Service Control Manager)
+    Service,
 
     /// Generate shell autocomplete script
     Completion {
@@ -105,45 +154,105 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Daemon => {
             pyn_daemon::run_daemon().await?;
         }
-        Commands::Ui => {
-            let exe_dir = env::current_exe()?
-                .parent()
-                .unwrap_or(Path::new("."))
-                .to_path_buf();
-            let gui_exe = if cfg!(windows) {
-                exe_dir.join("pyn-gui.exe")
+        #[cfg(windows)]
+        Commands::Service => {
+            pyn_daemon::windows_service::service::start_dispatcher()?;
+        }
+        Commands::Logs { project, lines, follow } => {
+            let target_name = project.or_else(detect_current_project_name).unwrap_or_else(|| {
+                eprintln!("{} Please specify a project name, e.g. 'pyn logs my-app'", "[pyn] ERROR:".red().bold());
+                std::process::exit(1);
+            });
+
+            let log_file = get_default_log_dir().join(format!("{}.log", target_name));
+            if !log_file.exists() {
+                eprintln!(
+                    "{} No log file found for project '{}' at {:?}",
+                    "[pyn] WARNING:".yellow().bold(),
+                    target_name,
+                    log_file
+                );
+                return Ok(());
+            }
+
+            println!(
+                "{}",
+                format!("{} Logs for '{}' ──────────────────────────────────────────", "●".red().bold(), target_name).bold()
+            );
+
+            let content = std::fs::read_to_string(&log_file).unwrap_or_default();
+            let all_lines: Vec<&str> = content.lines().collect();
+            let start_idx = if all_lines.len() > lines {
+                all_lines.len() - lines
             } else {
-                exe_dir.join("pyn-gui")
+                0
             };
 
-            if gui_exe.exists() {
-                StdCommand::new(gui_exe).spawn()?;
-            } else {
-                eprintln!(
-                    "{} {}",
-                    "[pyn] ERROR:".red().bold(),
-                    "pyn-gui executable not found in installation directory."
-                );
+            for line in &all_lines[start_idx..] {
+                println!("{}", line);
+            }
+
+            if follow {
+                use std::io::{BufRead, BufReader, Seek, SeekFrom};
+                let mut file = std::fs::File::open(&log_file)?;
+                file.seek(SeekFrom::End(0))?;
+                let mut reader = BufReader::new(file);
+
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                        Ok(_) => {
+                            print!("{}", line);
+                        }
+                        Err(e) => {
+                            eprintln!("Error reading log: {}", e);
+                            break;
+                        }
+                    }
+                }
             }
         }
-        Commands::Status => {
+        Commands::List { project } => {
             let (host, port, token) = ensure_daemon_running().await?;
             match ipc_call(&host, port, "GET", "/status", token.as_deref(), None, 5) {
                 Ok(res) => {
-                    println!(
-                        "\n{}",
-                        format!(
-                            "{} PYN Process Status ──────────────────────────────────────────",
-                            "●".red().bold()
-                        )
-                        .bold()
-                    );
-
                     if let Some(projects) = res.get("projects").and_then(|p| p.as_array()) {
-                        if projects.is_empty() {
-                            println!("  No projects registered. Run {} to start an app.\n", "pyn start".cyan());
+                        let filtered: Vec<&serde_json::Value> = if let Some(ref filter_name) = project {
+                            projects
+                                .iter()
+                                .filter(|p| p["name"].as_str() == Some(filter_name.as_str()))
+                                .collect()
+                        } else {
+                            projects.iter().collect()
+                        };
+
+                        if filtered.is_empty() {
+                            if let Some(ref filter_name) = project {
+                                println!(
+                                    "\n  No project found named '{}'. Run '{}' to view all projects.\n",
+                                    filter_name.yellow(),
+                                    "pyn list".cyan()
+                                );
+                            } else {
+                                println!(
+                                    "\n  No projects registered. Run '{}' inside a project repository to add it.\n",
+                                    "pyn add .".cyan()
+                                );
+                            }
                             return Ok(());
                         }
+
+                        println!(
+                            "\n{}",
+                            format!(
+                                "{} PYN Process List ───────────────────────────────────────────",
+                                "●".red().bold()
+                            )
+                            .bold()
+                        );
 
                         println!(
                             "{:<20} {:<10} {:<10} {:<10} {:<10} {:<12} {}",
@@ -157,12 +266,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         println!("{}", "─".repeat(80).dimmed());
 
-                        for p in projects {
+                        for p in filtered {
                             let name = p["name"].as_str().unwrap_or("—");
                             let runtime = p["runtime"].as_str().unwrap_or("—");
-                            let port = p["port"].as_u64().map(|v| format!(":{}", v)).unwrap_or_else(|| "—".to_string());
-                            let int_port = p["internal_port"].as_u64().map(|v| format!(":{}", v)).unwrap_or_else(|| "—".to_string());
-                            let pid = p["pid"].as_u64().map(|v| v.to_string()).or_else(|| p["container_id"].as_str().map(|s| s.to_string())).unwrap_or_else(|| "—".to_string());
+                            let port = p["port"]
+                                .as_u64()
+                                .map(|v| format!(":{}", v))
+                                .unwrap_or_else(|| "—".to_string());
+                            let int_port = p["internal_port"]
+                                .as_u64()
+                                .map(|v| format!(":{}", v))
+                                .unwrap_or_else(|| "—".to_string());
+                            let pid = p["pid"]
+                                .as_u64()
+                                .map(|v| v.to_string())
+                                .or_else(|| p["container_id"].as_str().map(|s| s.to_string()))
+                                .unwrap_or_else(|| "—".to_string());
                             let status = p["status"].as_str().unwrap_or("STOPPED");
                             let health = p["health_status"].as_str().unwrap_or("Offline");
 
@@ -198,31 +317,179 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Start { target } => {
+        Commands::Add {
+            path,
+            name,
+            port,
+            cmd,
+            cwd,
+            health_check,
+            runtime,
+            image,
+        } => {
+            let (host, ipc_port, token) = ensure_daemon_running().await?;
+
+            // Flag mode: register directly via flags without requiring pyn.yaml
+            if let (Some(proj_name), Some(pub_port)) = (name, port) {
+                let working_dir = cwd.unwrap_or_else(|| ".".to_string());
+                let abs_cwd = fs::canonicalize(&working_dir)
+                    .unwrap_or_else(|_| PathBuf::from(&working_dir))
+                    .to_string_lossy()
+                    .to_string();
+
+                let proj_cfg = ProjectConfig {
+                    name: proj_name.clone(),
+                    cwd: abs_cwd,
+                    cmd,
+                    port: Some(pub_port),
+                    runtime,
+                    graceful_restart: true,
+                    restart_on_crash: true,
+                    restart_backoff_seconds: 5,
+                    restart_backoff_factor: 2.0,
+                    max_restarts: 3,
+                    health_check: health_check.unwrap_or_else(|| "/".to_string()),
+                    health_check_type: HealthCheckType::Http,
+                    startup_timeout: 45,
+                    drain_timeout: 10,
+                    log_file: Some(get_default_log_dir().join(format!("{}.log", proj_name))),
+                    env: std::collections::HashMap::new(),
+                    env_file: None,
+                    pre_start: None,
+                    post_start: None,
+                    max_log_mb: 20,
+                    log_backups: 5,
+                    kill_orphans_on_start: true,
+                    max_memory_mb: None,
+                    warning_threshold: 0.8,
+                    restart_threshold: 0.9,
+                    kill_threshold: 1.0,
+                    image,
+                    container_port: None,
+                };
+
+                // Persist to standalone projects storage
+                let yaml_content = serde_yaml::to_string(&proj_cfg)?;
+                let save_path = get_pyn_projects_dir().join(format!("{}.yaml", proj_name));
+                fs::write(&save_path, yaml_content)?;
+
+                // Register with RegistryManager and live daemon
+                let reg = RegistryManager::new(None);
+                reg.register(&proj_name, &save_path)?;
+
+                let body = serde_json::to_value(&proj_cfg)?;
+                match ipc_call(&host, ipc_port, "POST", "/add_project", token.as_deref(), Some(&body), 10) {
+                    Ok(_) => {
+                        println!(
+                            "{} Added project '{}' on public port :{}\n  To start it: {}",
+                            "✓".green().bold(),
+                            proj_name.bold(),
+                            pub_port,
+                            format!("pyn start {}", proj_name).cyan()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("{} Failed to add project: {}", "[pyn] ERROR:".red().bold(), e);
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
+            }
+
+            // Path mode: register from a directory or specific YAML file path
+            if let Some(p) = path {
+                let target_file = if p.is_file() {
+                    p.clone()
+                } else if p.join("pyn.yaml").exists() {
+                    p.join("pyn.yaml")
+                } else if p.join("pyn.yml").exists() {
+                    p.join("pyn.yml")
+                } else {
+                    eprintln!(
+                        "{} No pyn.yaml found at {:?}\n\nEither create a pyn.yaml at that path or register with flags:\n  {}",
+                        "[pyn] ERROR:".red().bold(),
+                        p,
+                        "pyn add --name <name> --port <port> --cmd \"<cmd>\"".cyan()
+                    );
+                    std::process::exit(1);
+                };
+
+                match load_single_project_file(&target_file) {
+                    Ok(proj_cfg) => {
+                        let name = proj_cfg.name.clone();
+                        let pub_port = proj_cfg.port.unwrap_or(3000);
+
+                        let reg = RegistryManager::new(None);
+                        reg.register(&name, &target_file)?;
+
+                        let body = serde_json::to_value(&proj_cfg)?;
+                        match ipc_call(&host, ipc_port, "POST", "/add_project", token.as_deref(), Some(&body), 10) {
+                            Ok(_) => {
+                                println!(
+                                    "{} Added project '{}' from {:?} on public port :{}\n  To start it: {}",
+                                    "✓".green().bold(),
+                                    name.bold(),
+                                    target_file,
+                                    pub_port,
+                                    format!("pyn start {}", name).cyan()
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("{} Failed to add project: {}", "[pyn] ERROR:".red().bold(), e);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{} Failed to parse config from {:?}: {}", "[pyn] ERROR:".red().bold(), target_file, e);
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
+            }
+
+            // Bare 'pyn add' without arguments
+            eprintln!(
+                "{} Please specify a path (e.g. '{}') or provide --name and --port flags:\n  {}",
+                "[pyn] ERROR:".red().bold(),
+                "pyn add .".cyan(),
+                "pyn add --name <name> --port <port> --cmd \"<cmd>\"".cyan()
+            );
+            std::process::exit(1);
+        }
+        Commands::Remove { project } => {
             let (host, port, token) = ensure_daemon_running().await?;
 
-            if let Some(name_or_path) = target {
-                let path = Path::new(&name_or_path);
-                if path.exists() {
-                    // Path passed: register and start
-                    start_path_or_dir(path, &host, port, token.as_deref()).await?;
-                } else {
-                    // Project name passed: start by name
-                    start_by_name(&name_or_path, &host, port, token.as_deref()).await?;
+            // Unregister from registry
+            let reg = RegistryManager::new(None);
+            let _ = reg.unregister(&project);
+
+            // Clean up standalone saved yaml if any
+            let standalone_yaml = pyn_core::get_pyn_projects_dir().join(format!("{}.yaml", project));
+            let _ = fs::remove_file(standalone_yaml);
+
+            // Notify daemon to stop and remove
+            let body = json!({ "project": project });
+            match ipc_call(&host, port, "POST", "/unlink", token.as_deref(), Some(&body), 15) {
+                Ok(_) => {
+                    println!("{} Removed project '{}'", "✓".green().bold(), project.bold());
                 }
-            } else {
-                // No target: auto-detect current directory
-                let cwd = env::current_dir()?;
-                start_path_or_dir(&cwd, &host, port, token.as_deref()).await?;
+                Err(e) => {
+                    eprintln!("{} Failed to remove project: {}", "[pyn] ERROR:".red().bold(), e);
+                    std::process::exit(1);
+                }
             }
+        }
+        Commands::Start { project } => {
+            let (host, port, token) = ensure_daemon_running().await?;
+            start_by_name(&project, &host, port, token.as_deref()).await?;
         }
         Commands::Stop { project } => {
             let (host, port, token) = ensure_daemon_running().await?;
-            let proj = project.or_else(detect_current_project_name).unwrap_or_default();
-            println!("{}", format!("{} Stopping '{}'...", "●".red().bold(), proj).yellow());
+            println!("{}", format!("{} Stopping project '{}'...", "●".red().bold(), project).yellow());
 
-            match ipc_call(&host, port, "POST", "/stop", token.as_deref(), Some(&json!({"project": proj})), 30) {
-                Ok(_) => println!("{} Stopped project '{}'", "✓".green().bold(), proj),
+            match ipc_call(&host, port, "POST", "/stop", token.as_deref(), Some(&json!({"project": project})), 30) {
+                Ok(_) => println!("{} Stopped project '{}'", "✓".green().bold(), project),
                 Err(e) => {
                     eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e);
                     std::process::exit(1);
@@ -231,11 +498,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Restart { project, force, image } => {
             let (host, port, token) = ensure_daemon_running().await?;
-            let proj = project.or_else(detect_current_project_name).unwrap_or_default();
-            println!(
-                "{}",
-                format!("{} Hot-swapping '{}' (zero-downtime)...", "●".red().bold(), proj).cyan().bold()
-            );
+            let msg = if force {
+                format!("{} Force restarting project '{}'...", "●".red().bold(), project)
+            } else {
+                format!("{} Hot-swapping project '{}' (zero-downtime)...", "●".red().bold(), project)
+            };
+            println!("{}", msg.cyan().bold());
+
+            let mut body_map = serde_json::Map::new();
+            body_map.insert("project".to_string(), json!(project));
+            body_map.insert("force".to_string(), json!(force));
+            if let Some(img) = image {
+                body_map.insert("image".to_string(), json!(img));
+            }
+            let body = serde_json::Value::Object(body_map);
 
             match ipc_call(
                 &host,
@@ -243,55 +519,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "POST",
                 "/restart",
                 token.as_deref(),
-                Some(&json!({"project": proj, "force": force, "image": image})),
-                120,
+                Some(&body),
+                60,
             ) {
-                Ok(_) => println!("{} Hot-swap successful (0ms downtime)", "✓".green().bold()),
+                Ok(_) => println!("{} Project '{}' restarted successfully", "✓".green().bold(), project.bold()),
                 Err(e) => {
                     eprintln!("{} {}", "[pyn] DEPLOYMENT FAILED:".red().bold(), e);
                     std::process::exit(1);
                 }
-            }
-        }
-        Commands::Link { path } => {
-            let (host, port, token) = ensure_daemon_running().await?;
-            let target_path = path.unwrap_or_else(|| env::current_dir().unwrap_or(PathBuf::from(".")));
-            let pyn_file = if target_path.is_dir() {
-                target_path.join("pyn.yaml")
-            } else {
-                target_path
-            };
-
-            let res = ipc_call(
-                &host,
-                port,
-                "POST",
-                "/link",
-                token.as_deref(),
-                Some(&json!({"path": pyn_file.to_string_lossy()})),
-                10,
-            );
-
-            match res {
-                Ok(v) => println!("{} Linked project '{}'", "✓".green().bold(), v["project"].as_str().unwrap_or("")),
-                Err(e) => eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e),
-            }
-        }
-        Commands::Unlink { project } => {
-            let (host, port, token) = ensure_daemon_running().await?;
-            let res = ipc_call(
-                &host,
-                port,
-                "POST",
-                "/unlink",
-                token.as_deref(),
-                Some(&json!({"project": project})),
-                10,
-            );
-
-            match res {
-                Ok(_) => println!("{} Unlinked project '{}'", "✓".green().bold(), project),
-                Err(e) => eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e),
             }
         }
         Commands::Completion { shell } => {
@@ -321,32 +556,6 @@ async fn start_by_name(name: &str, host: &str, port: u16, token: Option<&str>) -
             std::process::exit(1);
         }
     }
-}
-
-async fn start_path_or_dir(path: &Path, host: &str, port: u16, token: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
-    let pyn_file = if path.is_dir() { path.join("pyn.yaml") } else { path.to_path_buf() };
-
-    let proj_cfg = if pyn_file.exists() {
-        load_single_project_file(&pyn_file)?
-    } else if path.is_dir() {
-        auto_detect_project_in_dir(path)?
-    } else {
-        return Err(format!("No project or pyn.yaml found at {:?}", path).into());
-    };
-
-    println!(
-        "{} Detected {} application '{}'",
-        "●".red().bold(),
-        proj_cfg.runtime.as_deref().unwrap_or("native").yellow().bold(),
-        proj_cfg.name.bold()
-    );
-
-    // Register with daemon
-    let body = serde_json::to_value(&proj_cfg)?;
-    let _ = ipc_call(host, port, "POST", "/add_project", token, Some(&body), 10);
-
-    // Start project
-    start_by_name(&proj_cfg.name, host, port, token).await
 }
 
 fn detect_current_project_name() -> Option<String> {

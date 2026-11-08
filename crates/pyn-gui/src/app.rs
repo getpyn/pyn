@@ -13,6 +13,7 @@ pub struct PynGuiApp {
     daemon_connected: bool,
     last_poll: Instant,
     active_health_modal: Option<ProjectStatusDto>,
+    active_logs_modal: Option<(String, String)>,
     show_add_modal: bool,
 
     // Form fields
@@ -39,6 +40,7 @@ impl PynGuiApp {
             daemon_connected: false,
             last_poll: Instant::now() - Duration::from_secs(10), // poll immediately
             active_health_modal: None,
+            active_logs_modal: None,
             show_add_modal: false,
             form_name: String::new(),
             form_port: "3000".to_string(),
@@ -94,6 +96,11 @@ impl PynGuiApp {
     }
 }
 
+fn paint_status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(radius * 2.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), radius, color);
+}
+
 impl eframe::App for PynGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Auto-poll every 1.5s
@@ -116,7 +123,8 @@ impl eframe::App for PynGuiApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     // Logo symbol: Red dot accent + PYN
-                    ui.label(RichText::new("●").color(Color32::from_rgb(230, 57, 70)).size(16.0));
+                    paint_status_dot(ui, Color32::from_rgb(230, 57, 70), 5.0);
+                    ui.add_space(4.0);
                     ui.label(RichText::new("PYN").color(Color32::WHITE).size(18.0).strong());
                     ui.label(RichText::new("— Process You Need").color(Color32::from_rgb(139, 148, 158)).size(14.0));
 
@@ -127,12 +135,17 @@ impl eframe::App for PynGuiApp {
 
                         ui.add_space(16.0);
 
-                        // Daemon Status Badge
-                        if self.daemon_connected {
-                            ui.label(RichText::new("● Daemon Active").color(Color32::from_rgb(46, 160, 67)).size(13.0));
-                        } else {
-                            ui.label(RichText::new("○ Daemon Offline").color(Color32::from_rgb(218, 54, 51)).size(13.0));
-                        }
+                        // Daemon Status Badge (clean vector dot, no tofu square)
+                        ui.horizontal(|ui| {
+                            let (dot_color, label_text, label_color) = if self.daemon_connected {
+                                (Color32::from_rgb(46, 160, 67), "Daemon Active", Color32::from_rgb(46, 160, 67))
+                            } else {
+                                (Color32::from_rgb(218, 54, 51), "Daemon Offline", Color32::from_rgb(218, 54, 51))
+                            };
+                            paint_status_dot(ui, dot_color, 4.0);
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(label_text).color(label_color).size(13.0));
+                        });
                     });
                 });
             });
@@ -150,13 +163,19 @@ impl eframe::App for PynGuiApp {
                     });
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        render_project_table(ui, &mut self.projects, &mut self.active_health_modal, |endpoint, name| {
-                            let body = json!({ "project": name });
-                            let cfg_path = get_default_config_path();
-                            let cfg = PynConfig::load_from_file(cfg_path).unwrap_or_default();
-                            let token = get_or_create_auth_token().ok();
-                            let _ = ipc_call(&cfg.ipc_host, cfg.ipc_port, "POST", endpoint, token.as_deref(), Some(&body), 15);
-                        });
+                        render_project_table(
+                            ui,
+                            &mut self.projects,
+                            &mut self.active_health_modal,
+                            &mut self.active_logs_modal,
+                            |endpoint, name| {
+                                let body = json!({ "project": name });
+                                let cfg_path = get_default_config_path();
+                                let cfg = PynConfig::load_from_file(cfg_path).unwrap_or_default();
+                                let token = get_or_create_auth_token().ok();
+                                let _ = ipc_call(&cfg.ipc_host, cfg.ipc_port, "POST", endpoint, token.as_deref(), Some(&body), 15);
+                            },
+                        );
                     });
                 }
             });
@@ -187,6 +206,45 @@ impl eframe::App for PynGuiApp {
                         }
                     });
                 });
+        }
+
+        // Logs Modal
+        if let Some((proj_name, content)) = self.active_logs_modal.clone() {
+            let mut close = false;
+            let mut refreshed = None;
+            egui::Window::new(format!("Logs: {}", proj_name))
+                .collapsible(false)
+                .resizable(true)
+                .default_width(620.0)
+                .default_height(400.0)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Refresh").clicked() {
+                            let log_path = pyn_core::get_default_log_dir().join(format!("{}.log", proj_name));
+                            refreshed = Some(std::fs::read_to_string(&log_path).unwrap_or_else(|_| "No logs recorded yet.".to_string()));
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                        let mut text = content.as_str();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .font(egui::TextStyle::Monospace)
+                                .interactive(false)
+                                .desired_width(f32::INFINITY)
+                        );
+                    });
+                });
+
+            if close {
+                self.active_logs_modal = None;
+            } else if let Some(new_c) = refreshed {
+                self.active_logs_modal = Some((proj_name, new_c));
+            }
         }
 
         // Add Project Modal
@@ -304,6 +362,7 @@ fn render_project_table<F>(
     ui: &mut egui::Ui,
     projects: &mut [ProjectStatusDto],
     active_health_modal: &mut Option<ProjectStatusDto>,
+    active_logs_modal: &mut Option<(String, String)>,
     mut action_caller: F,
 ) where
     F: FnMut(&str, &str),
@@ -395,6 +454,14 @@ fn render_project_table<F>(
                     let restart_btn = egui::Button::new(RichText::new("↻ Restart").color(if restart_enabled { Color32::from_rgb(88, 166, 255) } else { Color32::from_rgb(72, 79, 88) }));
                     if ui.add_enabled(restart_enabled, restart_btn).clicked() {
                         action_caller("/restart", &proj.name);
+                    }
+
+                    // Logs Button (Inspect stdout/stderr)
+                    let log_btn = egui::Button::new(RichText::new("Logs").color(Color32::from_rgb(201, 209, 217)));
+                    if ui.add(log_btn).clicked() {
+                        let log_path = pyn_core::get_default_log_dir().join(format!("{}.log", proj.name));
+                        let content = std::fs::read_to_string(&log_path).unwrap_or_else(|_| "No logs recorded yet.".to_string());
+                        *active_logs_modal = Some((proj.name.clone(), content));
                     }
                 });
 

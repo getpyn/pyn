@@ -198,6 +198,9 @@ pub fn load_single_project_file<P: AsRef<Path>>(path: P) -> Result<ProjectConfig
         if proj.port.is_none() {
             proj.port = Some(find_free_public_port(3000));
         }
+        if proj.log_file.is_none() {
+            proj.log_file = Some(get_default_log_dir().join(format!("{}.log", proj.name)));
+        }
         return Ok(proj);
     }
 
@@ -219,6 +222,9 @@ pub fn load_single_project_file<P: AsRef<Path>>(path: P) -> Result<ProjectConfig
             if proj.port.is_none() {
                 proj.port = Some(find_free_public_port(3000));
             }
+            if proj.log_file.is_none() {
+                proj.log_file = Some(get_default_log_dir().join(format!("{}.log", proj.name)));
+            }
             return Ok(proj);
         }
         if let Some(projects) = wrapped.projects {
@@ -229,6 +235,9 @@ pub fn load_single_project_file<P: AsRef<Path>>(path: P) -> Result<ProjectConfig
                 }
                 if proj.port.is_none() {
                     proj.port = Some(find_free_public_port(3000));
+                }
+                if proj.log_file.is_none() {
+                    proj.log_file = Some(get_default_log_dir().join(format!("{}.log", proj.name)));
                 }
                 return Ok(proj);
             }
