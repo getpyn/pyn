@@ -4,7 +4,7 @@
 
 # PYN — Process You Need
 
-**High-performance, cross-platform process manager, system daemon, and zero-downtime reverse proxy built in Rust.**
+**High-performance, cross-platform process manager, system daemon, native GUI, and zero-downtime reverse proxy built in Rust.**
 
 Supervise, monitor, and zero-downtime hot-swap any application — Node.js, Python, Go, Java, .NET, Rust, static sites, and Docker containers — with a single configuration file.
 
@@ -23,9 +23,11 @@ Supervise, monitor, and zero-downtime hot-swap any application — Node.js, Pyth
 - **Zero-Downtime Hot-Swaps**: Built-in Tokio TCP reverse proxy dynamically performs atomic traffic cutovers (`pyn restart <name>`), keeping old instances serving in-flight requests until new instances verify healthy.
 - **Automatic Failure Rollback**: If a candidate build fails its health check or crashes on startup, PYN immediately destroys the broken instance, frees internal ports, and keeps the active version running with 0ms downtime.
 - **Process Isolation & Anti-Zombie Protection**: Windows **Job Objects** (`KILL_ON_JOB_CLOSE`) and Linux **child subreaper** (`PR_SET_CHILD_SUBREAPER`) guarantee zero orphan process leaks even on abrupt termination.
+- **Automated Memory Guardian**: Enforces OS-level memory caps (`JOB_OBJECT_LIMIT_JOB_MEMORY`) with a default 512 MB ceiling per service. Background guardian monitors active RSS every 5 seconds and auto-triggers a zero-downtime hot-swap at 90% usage, allowing the OS kernel to recycle RAM with zero dropped packets.
 - **Lifecycle Hooks**:
   - `pre_start`: Run database migrations, asset builds, or environment checks before starting (aborts safely if it fails).
   - `post_start`: Trigger cache warmups or deployment webhooks once the application is verified healthy (`200 OK`).
+- **Native Desktop GUI**: Real-time management dashboard (`pyn-gui.exe`) featuring a compact 840x500 footprint, live latency probes, memory meters, and modal inspector cards.
 - **Automated Log Rotation**: Built-in size-based rotation (`max_log_mb`) and backup retention (`log_backups`) for stdout and stderr streams.
 - **Docker & Compose Integration**: Native support for Docker container stacks, blue-green container replacements, and `x-pyn` extensions inside `docker-compose.yml`.
 
@@ -66,18 +68,24 @@ restart_backoff_seconds: 5           # Initial backoff delay before restarting (
 restart_backoff_factor: 2.0          # Exponential backoff multiplier
 max_restarts: 5                      # Max sequential crash restarts before marking offline
 
-# 5. Logging & Log Rotation
+# 5. Memory Management & Guardian Watchdog
+max_memory_mb: 512.0                 # Memory limit in MB (defaults to 512.0 MB). Set null to disable.
+warning_threshold: 0.80              # 80% memory warning in daemon logs
+restart_threshold: 0.90              # 90% memory: auto-triggers zero-downtime hot-swap to reclaim RAM
+kill_threshold: 1.00                 # 100% memory: hard stop to protect OS kernel stability
+
+# 6. Logging & Log Rotation
 log_file: logs/app.log               # Custom log path (defaults to C:\pyn\logs\<name>.log)
 max_log_mb: 20                       # Maximum log file size in MB before rotating
 log_backups: 5                       # Number of rotated backup files to retain (e.g. app.log.1, app.log.2)
 
-# 6. Environment Variables
+# 7. Environment Variables
 env_file: .env                       # Path to .env file to parse key-value pairs from
 env:
   NODE_ENV: production
   DEBUG: "false"
 
-# 7. Docker Settings (Optional)
+# 8. Docker Settings (Optional)
 runtime: native                      # Runtime engine: 'native' or 'docker'
 image: myuser/app:latest             # Docker image tag (when runtime is docker)
 container_port: 8080                 # Internal port app listens on inside the container
@@ -96,12 +104,14 @@ projects:
     cmd: node dist/index.js
     graceful_restart: true
     health_check: /healthz
+    max_memory_mb: 512.0
     log_file: C:\apps\api\logs\api.log
 
   worker:
     cwd: C:\apps\worker
     cmd: python worker.py
     restart_on_crash: true
+    max_memory_mb: 256.0
 ```
 
 ---
@@ -135,10 +145,10 @@ All CLI commands communicate with the local background daemon over an HMAC-authe
 
 | Command | Action |
 |---|---|
-| `pyn list [project]` | Display table of all registered projects (Runtime, Public/Internal Ports, PID/CID, Status, Health). |
+| `pyn list [project]` | Display table of all registered projects (Runtime, Public/Internal Ports, PID/CID, Memory, Status, Health). |
 | `pyn add <path>` | Register a project from a repository containing `pyn.yaml` (e.g. `pyn add .` or `pyn add C:\apps\api`). |
 | `pyn add [path] --name --port` | Register a project on-the-fly via flags (`--cmd`, `--cwd`, `--health-check`) without needing a YAML file. |
-| `pyn remove <project>` | Unregister a project from the daemon (alias `pyn rm`). |
+| `pyn remove <project>` | Unregister a project from the daemon, close proxy listeners, and purge state (alias `pyn rm`). |
 | `pyn start <project>` | Start a specific registered project. |
 | `pyn stop <project>` | Gracefully stop a running project with connection draining. |
 | `pyn restart <project>` | Zero-downtime hot-swap with automatic failure rollback. |
@@ -173,7 +183,7 @@ All CLI commands communicate with the local background daemon over an HMAC-authe
 
 ### 1. Python / Django Application
 
-Django applications with virtual environments require isolated dependency execution and database migrations prior to serving traffic:
+Django applications with virtual environments require isolated dependency execution, database migrations, and memory constraints prior to serving traffic:
 
 ```yaml
 # pyn.yaml (placed in Django repository root)
@@ -198,6 +208,9 @@ health_check_type: http
 startup_timeout: 60
 drain_timeout: 10
 
+# Memory Guardian
+max_memory_mb: 512.0                 # Auto hot-swap at 90% (460 MB) to eliminate memory leaks
+
 # Dedicated Log Output
 log_file: logs/django.log
 max_log_mb: 25
@@ -208,9 +221,9 @@ env_file: .env
 
 ---
 
-### 2. Java / Spring Boot Application
+## 2. Java / Spring Boot Application
 
-Spring Boot applications running packaged executable JARs with Maven build verification and Actuator health endpoints:
+Spring Boot applications running packaged executable JARs with Maven build verification, JVM memory caps, and Actuator health endpoints:
 
 ```yaml
 # pyn.yaml (placed in Java repository root)
@@ -233,6 +246,9 @@ health_check: /actuator/health
 health_check_type: http
 startup_timeout: 90                  # Allows JVM startup & classloading time
 drain_timeout: 15
+
+# Memory Guardian
+max_memory_mb: 1024.0                # Kernel cap matching JVM container limit
 
 # Logs & Retention
 log_file: logs/spring.log
