@@ -1,0 +1,23 @@
+[package]
+name = "pyn"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pyn"
+path = "src/main.rs"
+
+[dependencies]
+pyn-core.workspace = true
+pyn-daemon.workspace = true
+pyn-ipc.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+colored = "2"

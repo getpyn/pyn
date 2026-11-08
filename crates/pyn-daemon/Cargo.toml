@@ -1,0 +1,19 @@
+[package]
+name = "pyn-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+pyn-core.workspace = true
+pyn-process.workspace = true
+pyn-proxy.workspace = true
+pyn-ipc.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"

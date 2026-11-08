@@ -1,0 +1,22 @@
+# Rust Build Output
+/target/
+**/*.rs.bk
+
+# Installer & Distribution
+Output/
+*.exe
+*.deb
+*.rpm
+
+# Runtime Data & Logs (Local Dev)
+*.log
+data/
+*.token
+state.json
+
+# IDEs & OS Files
+.vscode/
+.idea/
+*.swp
+*.DS_Store
+Thumbs.db

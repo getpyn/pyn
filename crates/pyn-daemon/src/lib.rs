@@ -1,0 +1,102 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use tracing::{error, info};
+
+use pyn_core::{
+    get_default_config_path, get_or_create_auth_token, parse_docker_compose, PortAllocator,
+    PynConfig, StateManager, TargetState,
+};
+use pyn_ipc::IpcServer;
+use pyn_process::Supervisor;
+use pyn_proxy::ProxyManager;
+
+#[cfg(windows)]
+pub mod windows_service;
+
+pub async fn run_daemon() -> Result<(), anyhow::Error> {
+    info!("Starting PYN background daemon...");
+
+    let config_path = get_default_config_path();
+    let mut config = if config_path.exists() {
+        PynConfig::load_from_file(&config_path).unwrap_or_else(|e| {
+            error!("Failed to load config from {:?}: {}. Using default.", config_path, e);
+            PynConfig::default()
+        })
+    } else {
+        // Check for docker-compose.yml or docker.yaml in root
+        let docker_path = std::path::Path::new("docker.yaml");
+        let compose_path = std::path::Path::new("docker-compose.yml");
+
+        if docker_path.exists() {
+            let mut cfg = PynConfig::default();
+            if let Ok(projects) = parse_docker_compose(docker_path, &cfg.log_dir) {
+                cfg.projects = projects;
+            }
+            cfg
+        } else if compose_path.exists() {
+            let mut cfg = PynConfig::default();
+            if let Ok(projects) = parse_docker_compose(compose_path, &cfg.log_dir) {
+                cfg.projects = projects;
+            }
+            cfg
+        } else {
+            PynConfig::default()
+        }
+    };
+
+    // Load registered project-local configs
+    let registry = pyn_core::RegistryManager::new(None);
+    for (name, path) in registry.list() {
+        if let Ok(proj_cfg) = pyn_core::load_single_project_file(&path) {
+            info!("Loaded registered project '{}' from {:?}", name, path);
+            config.projects.insert(name, proj_cfg);
+        }
+    }
+
+    let token = get_or_create_auth_token()
+        .map_err(|e| anyhow::anyhow!("Failed to read auth token: {}", e))?;
+
+    let state_manager = Arc::new(StateManager::new(None));
+    let proxy_manager = Arc::new(ProxyManager::new());
+
+    let mut exclude_ports = HashSet::new();
+    for p in config.projects.values() {
+        if let Some(port) = p.port {
+            exclude_ports.insert(port);
+        }
+    }
+
+    let port_allocator = PortAllocator::new(
+        config.internal_port_range_start,
+        config.internal_port_range_end,
+        exclude_ports,
+    );
+
+    let supervisor = Arc::new(Supervisor::new(
+        config.clone(),
+        port_allocator,
+        Arc::clone(&proxy_manager),
+        Arc::clone(&state_manager),
+    ));
+
+    // Auto-start projects that were marked RUNNING
+    for (name, _) in &config.projects {
+        if state_manager.get_target_state(name) == TargetState::Running {
+            let sup = Arc::clone(&supervisor);
+            let n = name.clone();
+            tokio::spawn(async move {
+                let _ = sup.start_project(&n).await;
+            });
+        }
+    }
+
+    let ipc_server = IpcServer::new(
+        config.ipc_host,
+        config.ipc_port,
+        token,
+        Arc::clone(&supervisor),
+    );
+
+    ipc_server.run().await?;
+    Ok(())
+}

@@ -1,0 +1,22 @@
+[package]
+name = "pyn-gui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pyn-gui"
+path = "src/main.rs"
+
+[dependencies]
+pyn-core.workspace = true
+pyn-ipc.workspace = true
+pyn-process.workspace = true
+eframe.workspace = true
+egui.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
