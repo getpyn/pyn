@@ -323,10 +323,15 @@ impl Supervisor {
     }
 
     pub async fn remove_project(&self, name: &str) -> Result<(), String> {
-        self.stop_project(name).await.ok();
+        let _ = self.stop_project(name).await;
+        self.proxy_manager.remove_proxy(name).await;
+        self.state_manager.remove_project(name);
+
         let mut projects = self.projects.lock().await;
-        projects.remove(name);
-        info!("Project '{}' removed from supervisor", name);
+        if projects.remove(name).is_none() {
+            return Err(format!("Project '{}' not found", name));
+        }
+        info!("Project '{}' removed from supervisor and proxies stopped", name);
         Ok(())
     }
 

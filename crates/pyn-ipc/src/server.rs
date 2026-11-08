@@ -160,11 +160,20 @@ async fn handle_ipc_client(
             }
         }
         ("POST", "/unlink") => {
-            let project = body_json["project"].as_str().unwrap_or("");
+            let project = body_json["project"].as_str().unwrap_or("").trim();
+            if project.is_empty() {
+                send_response(&mut stream, 400, "Bad Request", json!({"error": "Project name is required"})).await;
+                return;
+            }
             let reg = pyn_core::RegistryManager::new(None);
-            let _ = reg.unregister(project);
-            let _ = supervisor.remove_project(project).await;
-            send_response(&mut stream, 200, "OK", json!({"status": "unlinked", "project": project})).await;
+            let reg_removed = reg.unregister(project).unwrap_or(None).is_some();
+            let sup_result = supervisor.remove_project(project).await;
+
+            if !reg_removed && sup_result.is_err() {
+                send_response(&mut stream, 404, "Not Found", json!({"error": format!("Project '{}' not found", project)})).await;
+            } else {
+                send_response(&mut stream, 200, "OK", json!({"status": "unlinked", "project": project})).await;
+            }
         }
         _ => {
             send_response(&mut stream, 404, "Not Found", json!({"error": "Endpoint not found"})).await;

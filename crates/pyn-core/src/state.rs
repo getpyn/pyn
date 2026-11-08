@@ -94,4 +94,12 @@ impl StateManager {
         entry.container_id = container_id;
         let _ = self.write_unlocked(&map);
     }
+
+    pub fn remove_project(&self, name: &str) {
+        let _guard = self.lock.lock().unwrap();
+        let mut map = self.read_unlocked();
+        if map.remove(name).is_some() {
+            let _ = self.write_unlocked(&map);
+        }
+    }
 }

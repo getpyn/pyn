@@ -5,7 +5,7 @@ use serde_json::json;
 use std::env;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
@@ -466,22 +466,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Remove { project } => {
             let (host, port, token) = ensure_daemon_running().await?;
 
-            // Unregister from registry
-            let reg = RegistryManager::new(None);
-            let _ = reg.unregister(&project);
+            // 1. Resolve project name: if user passed '.' or a folder path, find its pyn.yaml and extract name
+            let target_name = if project == "." || Path::new(&project).exists() {
+                let p = Path::new(&project);
+                let yaml_candidate = if p.is_file() {
+                    Some(p.to_path_buf())
+                } else if p.join("pyn.yaml").exists() {
+                    Some(p.join("pyn.yaml"))
+                } else if p.join("pyn.yml").exists() {
+                    Some(p.join("pyn.yml"))
+                } else {
+                    None
+                };
+                if let Some(y) = yaml_candidate {
+                    pyn_core::load_single_project_file(&y)
+                        .map(|c| c.name)
+                        .unwrap_or_else(|_| project.clone())
+                } else {
+                    project.clone()
+                }
+            } else {
+                project.clone()
+            };
 
-            // Clean up standalone saved yaml if any
-            let standalone_yaml = pyn_core::get_pyn_projects_dir().join(format!("{}.yaml", project));
-            let _ = fs::remove_file(standalone_yaml);
-
-            // Notify daemon to stop and remove
-            let body = json!({ "project": project });
+            // 2. Notify daemon to stop and remove
+            let body = json!({ "project": target_name });
             match ipc_call(&host, port, "POST", "/unlink", token.as_deref(), Some(&body), 15) {
                 Ok(_) => {
-                    println!("{} Removed project '{}'", "✓".green().bold(), project.bold());
+                    // Unregister from local registry
+                    let reg = RegistryManager::new(None);
+                    let _ = reg.unregister(&target_name);
+
+                    // Clean up standalone saved yaml if any
+                    let standalone_yaml = pyn_core::get_pyn_projects_dir().join(format!("{}.yaml", target_name));
+                    let _ = fs::remove_file(standalone_yaml);
+
+                    println!("{} Removed project '{}'", "✓".green().bold(), target_name.bold());
                 }
                 Err(e) => {
-                    eprintln!("{} Failed to remove project: {}", "[pyn] ERROR:".red().bold(), e);
+                    eprintln!("{} Failed to remove project '{}': {}", "[pyn] ERROR:".red().bold(), target_name, e);
                     std::process::exit(1);
                 }
             }
