@@ -268,6 +268,14 @@ impl eframe::App for PynGuiApp {
                             ui.label(RichText::new(format!(":{}", modal_proj.internal_port.unwrap_or(0))).monospace().color(Color32::from_rgb(88, 166, 255)));
                             ui.end_row();
 
+                            ui.label(RichText::new("Memory").color(Color32::from_rgb(139, 148, 158)));
+                            if let Some(mem) = modal_proj.memory_mb {
+                                ui.label(RichText::new(format!("{:.1} MB", mem)).monospace().color(Color32::WHITE));
+                            } else {
+                                ui.label(RichText::new("—").color(Color32::from_rgb(110, 118, 129)));
+                            }
+                            ui.end_row();
+
                             ui.label(RichText::new("Process ID").color(Color32::from_rgb(139, 148, 158)));
                             let pid_str = modal_proj.pid.map(|p| p.to_string()).or(modal_proj.container_id).unwrap_or_else(|| "—".to_string());
                             ui.label(RichText::new(pid_str).monospace().color(Color32::WHITE));
@@ -524,6 +532,7 @@ fn render_project_table<F>(
             ui.label(RichText::new("PUBLIC").strong().color(Color32::from_rgb(139, 148, 158)));
             ui.label(RichText::new("INTERNAL").strong().color(Color32::from_rgb(139, 148, 158)));
             ui.label(RichText::new("PID / CID").strong().color(Color32::from_rgb(139, 148, 158)));
+            ui.label(RichText::new("MEM").strong().color(Color32::from_rgb(139, 148, 158)));
             ui.label(RichText::new("STATUS").strong().color(Color32::from_rgb(139, 148, 158)));
             ui.label(RichText::new("HEALTH").strong().color(Color32::from_rgb(139, 148, 158)));
             ui.label(RichText::new("ACTIONS").strong().color(Color32::from_rgb(139, 148, 158)));
@@ -558,6 +567,13 @@ fn render_project_table<F>(
                     ui.label(RichText::new(format!("{}", pid)).monospace());
                 } else if let Some(cid) = &proj.container_id {
                     ui.label(RichText::new(cid).monospace());
+                } else {
+                    ui.label(RichText::new("—").color(Color32::from_rgb(72, 79, 88)));
+                }
+
+                // Memory
+                if let Some(mem) = proj.memory_mb {
+                    ui.label(RichText::new(format!("{:.1} MB", mem)).monospace());
                 } else {
                     ui.label(RichText::new("—").color(Color32::from_rgb(72, 79, 88)));
                 }

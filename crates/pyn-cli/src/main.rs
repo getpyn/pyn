@@ -259,16 +259,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
 
                         println!(
-                            "{:<20} {:<10} {:<10} {:<10} {:<10} {:<12} {}",
+                            "{:<18} {:<8} {:<9} {:<9} {:<9} {:<10} {:<10} {}",
                             "PROJECT".bold(),
                             "TYPE".bold(),
                             "PUBLIC".bold(),
                             "INTERNAL".bold(),
                             "PID/CID".bold(),
+                            "MEM".bold(),
                             "STATUS".bold(),
                             "HEALTH".bold()
                         );
-                        println!("{}", "─".repeat(80).dimmed());
+                        println!("{}", "─".repeat(86).dimmed());
 
                         for p in filtered {
                             let name = p["name"].as_str().unwrap_or("—");
@@ -286,6 +287,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .map(|v| v.to_string())
                                 .or_else(|| p["container_id"].as_str().map(|s| s.to_string()))
                                 .unwrap_or_else(|| "—".to_string());
+                            let mem = p["memory_mb"]
+                                .as_f64()
+                                .map(|m| format!("{:.1} MB", m))
+                                .unwrap_or_else(|| "—".to_string());
                             let status = p["status"].as_str().unwrap_or("STOPPED");
                             let health = p["health_status"].as_str().unwrap_or("Offline");
 
@@ -302,12 +307,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
 
                             println!(
-                                "{:<20} {:<10} {:<10} {:<10} {:<10} {:<12} {}",
+                                "{:<18} {:<8} {:<9} {:<9} {:<9} {:<10} {:<10} {}",
                                 name.bold(),
                                 runtime,
                                 port.cyan(),
                                 int_port.blue(),
                                 pid,
+                                mem.dimmed(),
                                 status_colored,
                                 health_colored
                             );

@@ -79,6 +79,9 @@ pub async fn run_daemon() -> Result<(), anyhow::Error> {
         Arc::clone(&state_manager),
     ));
 
+    // Start automated memory guardian loop (enforces RAM ceiling and auto-recycles memory leaks)
+    Supervisor::start_memory_guardian(Arc::clone(&supervisor));
+
     // Auto-start projects that were marked RUNNING
     for (name, _) in &config.projects {
         if state_manager.get_target_state(name) == TargetState::Running {

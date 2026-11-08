@@ -7,7 +7,7 @@ pub mod job {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
         JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_JOB_MEMORY,
     };
 
     pub struct JobObject {
@@ -18,7 +18,7 @@ pub mod job {
     unsafe impl Sync for JobObject {}
 
     impl JobObject {
-        pub fn new() -> Option<Self> {
+        pub fn new(max_memory_bytes: Option<usize>) -> Option<Self> {
             unsafe {
                 let handle = CreateJobObjectW(ptr::null(), ptr::null());
                 if handle == 0 || handle == INVALID_HANDLE_VALUE {
@@ -29,6 +29,13 @@ pub mod job {
                 let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
                 info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
+                if let Some(mem_limit) = max_memory_bytes {
+                    if mem_limit > 0 {
+                        info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                        info.JobMemoryLimit = mem_limit;
+                    }
+                }
+
                 let success = SetInformationJobObject(
                     handle,
                     JobObjectExtendedLimitInformation,
@@ -37,12 +44,12 @@ pub mod job {
                 );
 
                 if success == 0 {
-                    error!("Failed to set JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE on Job Object");
+                    error!("Failed to set limits on Windows Job Object");
                     CloseHandle(handle);
                     return None;
                 }
 
-                debug!("Initialized Windows Job Object with KILL_ON_JOB_CLOSE");
+                debug!("Initialized Windows Job Object with KILL_ON_JOB_CLOSE (Memory Limit: {:?} bytes)", max_memory_bytes);
                 Some(Self { handle })
             }
         }

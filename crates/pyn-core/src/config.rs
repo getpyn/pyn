@@ -78,7 +78,7 @@ pub struct ProjectConfig {
     pub log_backups: u32,
     #[serde(default = "default_true")]
     pub kill_orphans_on_start: bool,
-    #[serde(default)]
+    #[serde(default = "default_max_memory_mb")]
     pub max_memory_mb: Option<f64>,
     #[serde(default = "default_warning_threshold")]
     pub warning_threshold: f64,
@@ -106,6 +106,7 @@ fn default_log_backups() -> u32 { 5 }
 fn default_warning_threshold() -> f64 { 0.80 }
 fn default_restart_threshold() -> f64 { 0.90 }
 fn default_kill_threshold() -> f64 { 1.00 }
+fn default_max_memory_mb() -> Option<f64> { Some(512.0) }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PynConfig {
@@ -528,5 +529,14 @@ health_check_type: http
         assert_eq!(cfg.log_backups, 10);
         assert_eq!(cfg.health_check, "/health");
         assert_eq!(cfg.health_check_type, HealthCheckType::Http);
+        assert_eq!(cfg.max_memory_mb, Some(512.0));
+
+        let yaml_custom_mem = r#"
+name: custom-mem-service
+cmd: python app.py
+max_memory_mb: 1024.0
+"#;
+        let cfg_custom: ProjectConfig = serde_yaml::from_str(yaml_custom_mem).expect("Failed to parse custom mem YAML");
+        assert_eq!(cfg_custom.max_memory_mb, Some(1024.0));
     }
 }

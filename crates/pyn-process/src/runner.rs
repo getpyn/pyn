@@ -94,7 +94,10 @@ impl RunningProcess {
         // 5. Windows Job Object containment
         #[cfg(windows)]
         let job = {
-            if let Some(job) = JobObject::new() {
+            let max_bytes = config.max_memory_mb
+                .filter(|&m| m > 0.0)
+                .map(|m| (m * 1024.0 * 1024.0) as usize);
+            if let Some(job) = JobObject::new(max_bytes) {
                 if let Some(handle) = child.raw_handle() {
                     job.assign_process(handle);
                 }

@@ -23,6 +23,7 @@ pub struct ManagedProject {
     pub internal_port: Option<u16>,
     pub started_at: Option<Instant>,
     pub restart_count: u32,
+    pub last_memory_mb: Option<f64>,
 }
 
 pub struct Supervisor {
@@ -51,6 +52,7 @@ impl Supervisor {
                     internal_port: None,
                     started_at: None,
                     restart_count: 0,
+                    last_memory_mb: None,
                 },
             );
         }
@@ -316,6 +318,7 @@ impl Supervisor {
                 internal_port: None,
                 started_at: None,
                 restart_count: 0,
+                last_memory_mb: None,
             },
         );
         info!("Project '{}' registered into supervisor", name);
@@ -368,7 +371,7 @@ impl Supervisor {
                 container_id,
                 status: status.clone(),
                 uptime_secs: uptime,
-                memory_mb: None,
+                memory_mb: proj.last_memory_mb,
                 health_endpoint: proj.config.health_check.clone(),
                 health_status: if is_running { "200 OK".to_string() } else { "Offline".to_string() },
                 health_latency_ms: if is_running { Some(1.2) } else { None },
@@ -376,6 +379,91 @@ impl Supervisor {
         }
 
         list
+    }
+
+    pub fn start_memory_guardian(supervisor: Arc<Self>) {
+        tokio::spawn(async move {
+            use sysinfo::{Pid, System};
+            let mut sys = System::new();
+
+            loop {
+                tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+
+                let targets = {
+                    let projects = supervisor.projects.lock().await;
+                    let mut t = Vec::new();
+                    for (name, proj) in projects.iter() {
+                        if let Some(ProjectInstance::Process(proc)) = &proj.instance {
+                            let limit = proj.config.max_memory_mb.unwrap_or(512.0);
+                            t.push((
+                                name.clone(),
+                                proc.pid,
+                                limit,
+                                proj.config.warning_threshold,
+                                proj.config.restart_threshold,
+                                proj.config.kill_threshold,
+                            ));
+                        }
+                    }
+                    t
+                };
+
+                if targets.is_empty() {
+                    continue;
+                }
+
+                sys.refresh_processes();
+
+                let mut to_restart = Vec::new();
+                let mut to_kill = Vec::new();
+
+                for (name, pid, limit, warn_th, restart_th, kill_th) in targets {
+                    let pid_sys = Pid::from(pid as usize);
+                    if let Some(proc) = sys.process(pid_sys) {
+                        let mem_mb = proc.memory() as f64 / (1024.0 * 1024.0);
+
+                        {
+                            let mut projects = supervisor.projects.lock().await;
+                            if let Some(proj) = projects.get_mut(&name) {
+                                proj.last_memory_mb = Some(mem_mb);
+                            }
+                        }
+
+                        if limit > 0.0 {
+                            if mem_mb >= limit * kill_th {
+                                error!(
+                                    "[{}] HARD MEMORY CEILING EXCEEDED: {:.1} MB >= {:.1} MB (100%). Terminating immediately to protect OS.",
+                                    name, mem_mb, limit
+                                );
+                                to_kill.push(name);
+                            } else if mem_mb >= limit * restart_th {
+                                warn!(
+                                    "[{}] Memory threshold reached: {:.1} MB >= {:.1} MB ({:.0}%). Triggering zero-downtime hot-swap to recycle memory.",
+                                    name, mem_mb, limit * restart_th, restart_th * 100.0
+                                );
+                                to_restart.push(name);
+                            } else if mem_mb >= limit * warn_th {
+                                warn!(
+                                    "[{}] High memory warning: {:.1} MB / {:.1} MB ({:.0}%)",
+                                    name, mem_mb, limit, (mem_mb / limit) * 100.0
+                                );
+                            }
+                        }
+                    }
+                }
+
+                for name in to_kill {
+                    let _ = supervisor.stop_project(&name).await;
+                }
+
+                for name in to_restart {
+                    let sup = Arc::clone(&supervisor);
+                    tokio::spawn(async move {
+                        let _ = sup.restart_project(&name, false, None).await;
+                    });
+                }
+            }
+        });
     }
 
     fn trigger_post_start(config: &ProjectConfig) {
