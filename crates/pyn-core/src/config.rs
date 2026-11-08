@@ -498,3 +498,35 @@ pub fn load_env_file<P: AsRef<Path>>(filepath: P) -> HashMap<String, String> {
 
     env_vars
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lifecycle_hooks_and_custom_logs() {
+        let yaml = r#"
+name: my-service
+port: 8080
+cmd: python app.py --port {port}
+cwd: /var/www/service
+pre_start: python migrate.py
+post_start: curl http://localhost:8080/warmup
+log_file: /var/log/service.log
+max_log_mb: 50
+log_backups: 10
+health_check: /health
+health_check_type: http
+"#;
+        let cfg: ProjectConfig = serde_yaml::from_str(yaml).expect("Failed to parse YAML");
+        assert_eq!(cfg.name, "my-service");
+        assert_eq!(cfg.port, Some(8080));
+        assert_eq!(cfg.pre_start.as_deref(), Some("python migrate.py"));
+        assert_eq!(cfg.post_start.as_deref(), Some("curl http://localhost:8080/warmup"));
+        assert_eq!(cfg.log_file, Some(PathBuf::from("/var/log/service.log")));
+        assert_eq!(cfg.max_log_mb, 50);
+        assert_eq!(cfg.log_backups, 10);
+        assert_eq!(cfg.health_check, "/health");
+        assert_eq!(cfg.health_check_type, HealthCheckType::Http);
+    }
+}

@@ -145,7 +145,7 @@ impl RunningProcess {
     }
 }
 
-async fn run_shell_command(
+pub(crate) async fn run_shell_command(
     cmd_str: &str,
     cwd: &str,
     env: &HashMap<String, String>,

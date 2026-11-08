@@ -16,149 +16,231 @@ Supervise, monitor, and zero-downtime hot-swap any application — Node.js, Pyth
 
 ---
 
-## Highlights
+## Features & Highlights
 
-- **Single Static Binary**: Built 100% in Rust. Zero runtime dependencies, no Python or Node.js required, sub-10ms CLI invocation, and sub-5 MB idle RAM footprint.
-- **Native System Daemon**: Runs as an authentic Windows Service (SCM) on Windows and a `systemd` daemon on Linux. Starts on boot with zero logged-in user required.
-- **Zero-Downtime Restarts**: Built-in Tokio TCP reverse proxy performs atomic hot-swaps (`pyn restart <name>`), keeping active traffic running until candidate instances pass health checks.
-- **Automated Failure Rollback**: If a new release crashes or fails its health check, PYN destroys the broken candidate and keeps the active version running with 0ms downtime.
-- **Anti-Zombie & OS Containment**: Windows **Job Objects** (`KILL_ON_JOB_CLOSE`) and Linux **child subreaper** (`PR_SET_CHILD_SUBREAPER`) guarantee zero orphan process leaks even on unexpected termination.
-- **Unified Docker Support**: Parse existing `docker.yaml` / `docker-compose.yml` directly using `x-pyn` extension blocks or Docker `labels`. Zero-downtime blue-green container deploys without Kubernetes complexity.
-- **Universal Runtime**: Language-agnostic. Supports Python (Gunicorn/Uvicorn), Node.js, Go, Java, .NET, PHP, and zero-config static site serving.
-- **Lifecycle Hooks**: `pre_start` runs builds/migrations before launch (aborts safely on failure); `post_start` executes warmup tasks once healthy.
-- **Turnkey Setup**: `pyn service install` registers the service, auto-starts the daemon, and configures native shell completions in one command.
-
----
-
-## Quickstart
-
-### 1. Installation
-
-#### Windows
-Download `pyn-setup.exe` or compile from source.
-
-Open **PowerShell as Administrator** and run:
-```powershell
-pyn service install
-```
-*`install` registers the Windows Service, enables auto-start on boot, and configures native tab completion.*
-
-#### Linux (Ubuntu / Debian / RHEL)
-```bash
-# Copy binary to system path
-sudo cp pyn /usr/local/bin/
-
-# Register systemd service and enable completions
-sudo pyn service install
-```
+- **Single Static Binary**: Built 100% in Rust. Zero runtime dependencies, no Python or Node.js runtime required, sub-10ms CLI invocation, and sub-5 MB idle memory footprint.
+- **True Background System Daemon**: Runs as an authentic Windows Service (Service Control Manager) on Windows and a `systemd` daemon on Linux. Boots automatically with zero black command prompt windows or logged-in user session required.
+- **Zero-Downtime Hot-Swaps**: Built-in Tokio TCP reverse proxy dynamically performs atomic traffic cutovers (`pyn restart <name>`), keeping old instances serving in-flight requests until new instances verify healthy.
+- **Automatic Failure Rollback**: If a candidate build fails its health check or crashes on startup, PYN immediately destroys the broken instance, frees internal ports, and keeps the active version running with 0ms downtime.
+- **Process Isolation & Anti-Zombie Protection**: Windows **Job Objects** (`KILL_ON_JOB_CLOSE`) and Linux **child subreaper** (`PR_SET_CHILD_SUBREAPER`) guarantee zero orphan process leaks even on abrupt termination.
+- **Lifecycle Hooks**:
+  - `pre_start`: Run database migrations, asset builds, or environment checks before starting (aborts safely if it fails).
+  - `post_start`: Trigger cache warmups or deployment webhooks once the application is verified healthy (`200 OK`).
+- **Automated Log Rotation**: Built-in size-based rotation (`max_log_mb`) and backup retention (`log_backups`) for stdout and stderr streams.
+- **Docker & Compose Integration**: Native support for Docker container stacks, blue-green container replacements, and `x-pyn` extensions inside `docker-compose.yml`.
 
 ---
 
-### 2. Configure a Project
+## Raw Configuration Reference
 
-PYN supports two configuration formats:
+Every project can be configured via a local `pyn.yaml` in its repository or globally via `config.yaml`.
 
-#### Option A: Bare-Metal Setup (`config.yaml` or `pyn.yaml`)
+### Complete `pyn.yaml` Specification
+
+```yaml
+name: my-app                         # Unique project identifier
+port: 8000                           # Public port exposed to clients / reverse proxy
+cwd: .                               # Working directory (defaults to directory containing pyn.yaml)
+
+# 1. Execution & Dynamic Port Placeholder
+# {port} is replaced dynamically by PYN with an isolated internal loopback port (e.g. 19001, 19002)
+cmd: node dist/server.js --port {port}
+
+# 2. Lifecycle Hooks
+# pre_start: Command executed before process launch. If this fails (non-zero exit), startup is aborted safely.
+pre_start: npm run build
+
+# post_start: Command executed asynchronously after candidate passes health check (200 OK). Ideal for cache warming.
+post_start: curl -s http://127.0.0.1:8000/api/warmup
+
+# 3. Health Checks & Zero-Downtime Hot-Swaps
+graceful_restart: true               # Enable atomic zero-downtime hot-swap proxy routing
+health_check: /healthz               # Health probe endpoint path
+health_check_type: http              # Protocol: http, https, or tcp
+startup_timeout: 45                  # Maximum seconds to wait for application to return 200 OK
+drain_timeout: 10                    # Seconds to allow in-flight connections on old instance to finish
+
+# 4. Crash Recovery & Supervision
+restart_on_crash: true               # Automatically reboot process if it exits unexpectedly
+restart_backoff_seconds: 5           # Initial backoff delay before restarting (seconds)
+restart_backoff_factor: 2.0          # Exponential backoff multiplier
+max_restarts: 5                      # Max sequential crash restarts before marking offline
+
+# 5. Logging & Log Rotation
+log_file: logs/app.log               # Custom log path (defaults to C:\pyn\logs\<name>.log)
+max_log_mb: 20                       # Maximum log file size in MB before rotating
+log_backups: 5                       # Number of rotated backup files to retain (e.g. app.log.1, app.log.2)
+
+# 6. Environment Variables
+env_file: .env                       # Path to .env file to parse key-value pairs from
+env:
+  NODE_ENV: production
+  DEBUG: "false"
+
+# 7. Docker Settings (Optional)
+runtime: native                      # Runtime engine: 'native' or 'docker'
+image: myuser/app:latest             # Docker image tag (when runtime is docker)
+container_port: 8080                 # Internal port app listens on inside the container
+```
+
+### Global Daemon Registry (`config.yaml`)
+
 - **Windows**: `C:\pyn\config.yaml`
 - **Linux**: `/etc/pyn/config.yaml`
 
 ```yaml
 projects:
   api:
-    cwd: C:\apps\my_api
-    port: 3000                     # Public port exposed to users / Nginx
+    cwd: C:\apps\api
+    port: 3000
     cmd: node dist/index.js
-    graceful_restart: true         # Zero-downtime hot-swaps
+    graceful_restart: true
     health_check: /healthz
-    startup_timeout: 30
-    drain_timeout: 10
-```
+    log_file: C:\apps\api\logs\api.log
 
-#### Option B: Docker Compose Setup (`docker.yaml` or `docker-compose.yml`)
-Attach a lightweight `x-pyn` block inside your existing Compose file:
-
-```yaml
-version: "3.8"
-services:
-  db:
-    image: postgres:16-alpine
-
-  api:
-    image: myuser/api:latest
-    depends_on: [db]
-    x-pyn:
-      port: 3000                   # Public port PYN proxies
-      container_port: 8000         # Port app listens on inside container
-      health_check: /healthz
-      startup_timeout: 45
-      drain_timeout: 15
+  worker:
+    cwd: C:\apps\worker
+    cmd: python worker.py
+    restart_on_crash: true
 ```
 
 ---
 
-### 3. Manage & Monitor
+## Installation & Setup
 
+### Windows
+1. Download and run `pyn-setup.exe` (select **Full**, **GUI only**, or **CLI only**).
+2. The installer automatically registers PYN as a native background Windows Service (`pyn.exe service`).
+
+To manage the service manually from an elevated terminal:
+```powershell
+sc.exe start pyn     # Start daemon service
+sc.exe stop pyn      # Stop daemon service
+```
+
+### Linux (Ubuntu / Debian / RHEL)
 ```bash
-# List all registered projects (both running and stopped)
-pyn list
+# Copy binary to system path
+sudo cp pyn /usr/local/bin/
 
-# Add project from current folder (looks for pyn.yaml)
-pyn add .
-
-# Add project directly with inline flags (no YAML needed)
-pyn add --name my-api --port 3000 --cmd "node app.js"
-
-# Start or stop a specific project
-pyn start my-api
-pyn stop my-api
-
-# Hot-swap code with zero downtime (automatically rolls back if health checks fail)
-pyn restart my-api
-
-# Force immediate restart (bypassing connection drain)
-pyn restart my-api -f
-
-# View or stream live logs
-pyn logs my-api -f
-
-# Remove project from daemon
-pyn remove my-api
+# Register and start systemd service
+sudo pyn service install
 ```
 
 ---
 
 ## CLI Reference
 
-All CLI commands interact with the background daemon over an HMAC-authenticated local IPC channel (`127.0.0.1:46800`).
-
-### Project Lifecycle & Management
+All CLI commands communicate with the local background daemon over an HMAC-authenticated IPC channel (`127.0.0.1:46800`).
 
 | Command | Action |
 |---|---|
-| `pyn list [project]` | Display live table of all registered projects (Runtime, Public/Internal Ports, PID/CID, Status, Health). Filters to one project if specified. |
-| `pyn add <path>` | Register a project from a directory or YAML file (e.g. `pyn add .` or `pyn add D:\apps\api`). Requires `pyn.yaml` at that path. |
-| `pyn add --name --port` | Register a project directly via flags (`--cmd`, `--cwd`, `--health-check`) without needing a `pyn.yaml`. |
+| `pyn list [project]` | Display table of all registered projects (Runtime, Public/Internal Ports, PID/CID, Status, Health). |
+| `pyn add <path>` | Register a project from a repository containing `pyn.yaml` (e.g. `pyn add .` or `pyn add C:\apps\api`). |
+| `pyn add [path] --name --port` | Register a project on-the-fly via flags (`--cmd`, `--cwd`, `--health-check`) without needing a YAML file. |
 | `pyn remove <project>` | Unregister a project from the daemon (alias `pyn rm`). |
-| `pyn start <project>` | Start a specific registered project and verify health. |
+| `pyn start <project>` | Start a specific registered project. |
 | `pyn stop <project>` | Gracefully stop a running project with connection draining. |
 | `pyn restart <project>` | Zero-downtime hot-swap with automatic failure rollback. |
-| `pyn restart <project> -f` | Force immediate hard kill and restart (bypassing drain). |
+| `pyn restart <project> -f` | Force immediate hard restart (bypassing connection drain). |
 | `pyn restart <project> --image <tag>` | Blue-green hot-swap to a new Docker container image. |
-| `pyn logs <project>` | View stdout and stderr logs for a project (alias `pyn log`, options: `-n <lines>`, `-f` to stream). |
-| `pyn daemon` | Run the PYN daemon in foreground (useful for Docker container PID 1 or debugging). |
+| `pyn logs <project>` | View or stream stdout and stderr logs (`-n <lines>`, `-f` to follow). |
+| `pyn daemon` | Run the PYN daemon in foreground (for container PID 1 or debugging). |
 
-### Shell Autocompletion
+### Understanding `pyn add` & Working Directories
 
-Tab completion is configured automatically on `pyn service install`. For manual generation:
+1. **Repository Mode (`pyn.yaml`)**:
+   ```bash
+   pyn add .                  # Registers current directory
+   pyn add C:\projects\api    # Registers specific directory
+   ```
 
-```powershell
-# PowerShell
-pyn completion powershell
+2. **Flag Mode (Zero Configuration File)**:
+   - **Inside your project folder**: PYN automatically saves your current directory as the working directory (`cwd`):
+     ```bash
+     cd C:\projects\my-api
+     pyn add --name my-api --port 3000 --cmd "node app.js"
+     ```
+   - **From outside the project folder**: Pass the path directly or use `--cwd`:
+     ```bash
+     pyn add C:\projects\my-api --name my-api --port 3000 --cmd "node app.js"
+     pyn add --name my-api --port 3000 --cmd "node app.js" --cwd C:\projects\my-api
+     ```
 
-# Bash / Zsh / Fish
-pyn completion bash
-pyn completion zsh
-pyn completion fish
+---
+
+## Real-World Production Examples
+
+### 1. Python / Django Application
+
+Django applications with virtual environments require isolated dependency execution and database migrations prior to serving traffic:
+
+```yaml
+# pyn.yaml (placed in Django repository root)
+name: django-api
+port: 8000                           # Public port exposed by reverse proxy
+cwd: .
+
+# Virtual Environment & Execution
+# Windows uses .venv\Scripts\uvicorn.exe; Linux uses .venv/bin/uvicorn
+cmd: .venv\Scripts\uvicorn.exe myproject.asgi:application --port {port}
+
+# Database Migrations (aborts launch safely if migrations fail)
+pre_start: .venv\Scripts\python.exe manage.py migrate
+
+# Cache Warmup Hook (runs once 200 OK is verified)
+post_start: curl -s http://127.0.0.1:8000/api/healthz
+
+# Zero-Downtime Hot-Swaps
+graceful_restart: true
+health_check: /healthz
+health_check_type: http
+startup_timeout: 60
+drain_timeout: 10
+
+# Dedicated Log Output
+log_file: logs/django.log
+max_log_mb: 25
+log_backups: 5
+
+env_file: .env
+```
+
+---
+
+### 2. Java / Spring Boot Application
+
+Spring Boot applications running packaged executable JARs with Maven build verification and Actuator health endpoints:
+
+```yaml
+# pyn.yaml (placed in Java repository root)
+name: spring-service
+port: 8080                           # Public port exposed by reverse proxy
+cwd: .
+
+# Spring Boot execution with dynamic internal port injection
+cmd: java -Xms256m -Xmx512m -jar target/service-1.0.0.jar --server.port={port}
+
+# Build Verification (aborts launch if package build fails)
+pre_start: ./mvnw package -DskipTests
+
+# Post-Deployment Hook (runs once Spring Boot reports UP)
+post_start: curl -s http://127.0.0.1:8080/actuator/info
+
+# Spring Boot Actuator Health Probe
+graceful_restart: true
+health_check: /actuator/health
+health_check_type: http
+startup_timeout: 90                  # Allows JVM startup & classloading time
+drain_timeout: 15
+
+# Logs & Retention
+log_file: logs/spring.log
+max_log_mb: 50
+log_backups: 10
+
+env:
+  SPRING_PROFILES_ACTIVE: production
 ```
 
 ---
@@ -170,40 +252,20 @@ pyn completion fish
 When `graceful_restart: true` is enabled, the public port is bound exclusively by PYN's Tokio async reverse proxy:
 
 ```
-Clients ──► [Public Port 3000 (Proxy)]
+Clients ──► [Public Port (Reverse Proxy)]
                      │
          ┌───────────┴───────────┐
          ▼                       ▼
    [Instance A (Port 19001)]   [Instance B (Port 19002)]
-        (Draining requests)         (New: Healthy & Active)
+       (Draining requests)         (New: Healthy & Active)
 ```
 
-1. PYN allocates a dynamic loopback port (`19000-19999`).
+1. PYN allocates an isolated loopback port (`19000-19999`).
 2. Candidate instance spawns and executes `pre_start` hook (if present).
 3. PYN polls the health check endpoint until `200 OK` is returned.
-4. If healthy: PYN atomically updates its Tokio watch channel, routing all new TCP connections to the new instance.
-5. In-flight connections on the old instance continue processing for `drain_timeout` seconds before the old instance is terminated.
+4. Once healthy, PYN atomically updates its Tokio watch channel, routing all incoming TCP connections to the candidate.
+5. In-flight connections on the previous instance continue processing for `drain_timeout` seconds before the old instance is terminated.
 6. **Automatic Rollback**: If the candidate crashes or fails health checks within `startup_timeout`, PYN terminates the candidate, releases the port, and keeps the active version running uninterrupted.
-
----
-
-## Building from Source
-
-### Prerequisites
-* Rust 1.75+ (`rustc` and `cargo`)
-* Windows: Visual Studio C++ Build Tools (MSVC)
-
-### Build Executable
-```powershell
-cargo build --release
-# Generates: target/release/pyn.exe
-```
-
-### Build Windows Installer (Inno Setup)
-```powershell
-ISCC.exe setup.iss
-# Generates: Output/pyn-setup.exe
-```
 
 ---
 

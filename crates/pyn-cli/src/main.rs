@@ -335,7 +335,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Flag mode: register directly via flags without requiring pyn.yaml
             if let (Some(proj_name), Some(pub_port)) = (name, port) {
-                let working_dir = cwd.unwrap_or_else(|| ".".to_string());
+                let working_dir = cwd
+                    .or_else(|| path.map(|p| p.to_string_lossy().to_string()))
+                    .unwrap_or_else(|| ".".to_string());
                 let abs_cwd = fs::canonicalize(&working_dir)
                     .unwrap_or_else(|_| PathBuf::from(&working_dir))
                     .to_string_lossy()

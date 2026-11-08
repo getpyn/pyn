@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use pyn_core::{
     wait_for_health, PortAllocator, ProjectConfig, PynConfig, StateManager, TargetState,
@@ -113,6 +113,7 @@ impl Supervisor {
             proj.instance = Some(ProjectInstance::Container(container));
             proj.internal_port = Some(internal_port);
             proj.started_at = Some(Instant::now());
+            Self::trigger_post_start(&proj.config);
         } else {
             let proc = RunningProcess::spawn(&proj.config, internal_port)
                 .await
@@ -139,6 +140,7 @@ impl Supervisor {
             proj.instance = Some(ProjectInstance::Process(proc));
             proj.internal_port = Some(internal_port);
             proj.started_at = Some(Instant::now());
+            Self::trigger_post_start(&proj.config);
         }
 
         info!("Project '{}' started successfully on port {}", name, internal_port);
@@ -224,6 +226,7 @@ impl Supervisor {
             }
             proj.started_at = Some(Instant::now());
             proj.restart_count += 1;
+            Self::trigger_post_start(&proj.config);
         } else {
             let candidate_res = RunningProcess::spawn(&proj.config, candidate_port).await;
             let candidate = match candidate_res {
@@ -267,6 +270,7 @@ impl Supervisor {
             }
             proj.started_at = Some(Instant::now());
             proj.restart_count += 1;
+            Self::trigger_post_start(&proj.config);
         }
 
         info!("Project '{}' restarted successfully with zero downtime!", name);
@@ -367,6 +371,30 @@ impl Supervisor {
         }
 
         list
+    }
+
+    fn trigger_post_start(config: &ProjectConfig) {
+        if let Some(post_cmd) = &config.post_start {
+            let cmd_str = post_cmd.clone();
+            let cwd = config.cwd.clone();
+            let env = config.env.clone();
+            let name = config.name.clone();
+            tokio::spawn(async move {
+                info!("[{}] Running post_start hook: {}", name, cmd_str);
+                match crate::runner::run_shell_command(&cmd_str, &cwd, &env).await {
+                    Ok(status) => {
+                        if status.success() {
+                            info!("[{}] post_start hook completed successfully", name);
+                        } else {
+                            warn!("[{}] post_start hook exited with status {:?}", name, status.code());
+                        }
+                    }
+                    Err(e) => {
+                        error!("[{}] Failed to execute post_start hook: {}", name, e);
+                    }
+                }
+            });
+        }
     }
 }
 
