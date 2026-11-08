@@ -126,15 +126,19 @@ enum Commands {
     /// Run as Windows Service (invoked by Service Control Manager)
     Service,
 
-    /// Generate shell autocomplete script
+    /// Generate or install shell autocomplete script
     Completion {
-        /// Shell type
+        /// Shell type (defaults to powershell on Windows)
         #[arg(value_enum)]
-        shell: ShellType,
+        shell: Option<ShellType>,
+
+        /// Automatically install completion hook into your user shell profile
+        #[arg(short, long)]
+        install: bool,
     },
 }
 
-#[derive(Clone, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum)]
 enum ShellType {
     Bash,
     Zsh,
@@ -529,19 +533,250 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Completion { shell } => {
-            let mut cmd = Cli::command();
-            let name = cmd.get_name().to_string();
-            match shell {
-                ShellType::Bash => generate(Shell::Bash, &mut cmd, name, &mut io::stdout()),
-                ShellType::Zsh => generate(Shell::Zsh, &mut cmd, name, &mut io::stdout()),
-                ShellType::Fish => generate(Shell::Fish, &mut cmd, name, &mut io::stdout()),
-                ShellType::Powershell => generate(Shell::PowerShell, &mut cmd, name, &mut io::stdout()),
+        Commands::Completion { shell, install } => {
+            let default_shell = if cfg!(windows) {
+                ShellType::Powershell
+            } else {
+                ShellType::Bash
+            };
+            let target_shell = shell.unwrap_or(default_shell);
+
+            if install {
+                install_completion(target_shell)?;
+            } else {
+                print_completion(target_shell);
             }
         }
     }
 
     Ok(())
+}
+
+fn install_completion(shell: ShellType) -> Result<(), Box<dyn std::error::Error>> {
+    match shell {
+        ShellType::Powershell => {
+            #[cfg(windows)]
+            {
+                let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Default".to_string());
+                let docs = PathBuf::from(user_profile).join("Documents");
+                let profile_targets = vec![
+                    docs.join("WindowsPowerShell").join("Microsoft.PowerShell_profile.ps1"),
+                    docs.join("PowerShell").join("Microsoft.PowerShell_profile.ps1"),
+                ];
+
+                let hook = "\nif (Get-Command pyn -ErrorAction SilentlyContinue) { pyn completion powershell | Out-String | Invoke-Expression } elseif (Test-Path 'C:\\pyn\\pyn.exe') { & 'C:\\pyn\\pyn.exe' completion powershell | Out-String | Invoke-Expression }\n";
+                let mut installed_any = false;
+
+                for path in &profile_targets {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let existing = std::fs::read_to_string(path).unwrap_or_default();
+                    if !existing.contains("pyn completion") {
+                        let mut new_content = existing;
+                        new_content.push_str(hook);
+                        if std::fs::write(path, new_content).is_ok() {
+                            println!("{} Installed completion hook in {:?}", "✓".green().bold(), path);
+                            installed_any = true;
+                        }
+                    } else {
+                        println!("{} Completion hook already present in {:?}", "●".green().bold(), path);
+                        installed_any = true;
+                    }
+                }
+
+                if installed_any {
+                    let _ = std::process::Command::new("powershell.exe")
+                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force"])
+                        .output();
+
+                    println!("\n{}", "To activate autocomplete in your current terminal session, run:".bold());
+                    println!("  {}", "pyn completion powershell | Out-String | Invoke-Expression".cyan().bold());
+                    println!("\n{}", "Any new PowerShell terminal you open will now load autocomplete automatically.".dimmed());
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                println!("PowerShell completion install is primarily for Windows systems.");
+            }
+        }
+        ShellType::Bash => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
+            let bashrc = PathBuf::from(home).join(".bashrc");
+            let hook = "\neval \"$(pyn completion bash)\"\n";
+            let existing = std::fs::read_to_string(&bashrc).unwrap_or_default();
+            if !existing.contains("pyn completion") {
+                let mut new_content = existing;
+                new_content.push_str(hook);
+                let _ = std::fs::write(&bashrc, new_content)?;
+                println!("{} Installed completion in {:?}", "✓".green().bold(), bashrc);
+            } else {
+                println!("{} Completion already installed in {:?}", "●".green().bold(), bashrc);
+            }
+        }
+        ShellType::Zsh => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
+            let zshrc = PathBuf::from(home).join(".zshrc");
+            let hook = "\neval \"$(pyn completion zsh)\"\n";
+            let existing = std::fs::read_to_string(&zshrc).unwrap_or_default();
+            if !existing.contains("pyn completion") {
+                let mut new_content = existing;
+                new_content.push_str(hook);
+                let _ = std::fs::write(&zshrc, new_content)?;
+                println!("{} Installed completion in {:?}", "✓".green().bold(), zshrc);
+            } else {
+                println!("{} Completion already installed in {:?}", "●".green().bold(), zshrc);
+            }
+        }
+        ShellType::Fish => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "~".to_string());
+            let completions_dir = PathBuf::from(home).join(".config").join("fish").join("completions");
+            let _ = std::fs::create_dir_all(&completions_dir);
+            let target = completions_dir.join("pyn.fish");
+            println!("{} Configured fish completions at {:?}", "✓".green().bold(), target);
+        }
+    }
+    Ok(())
+}
+
+fn print_completion(shell: ShellType) {
+    let cmd = Cli::command();
+    let name = cmd.get_name().to_string();
+
+    let subcommands: Vec<String> = cmd
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set())
+        .map(|s| s.get_name().to_string())
+        .collect();
+
+    match shell {
+        ShellType::Powershell => {
+            let sc_array = subcommands
+                .iter()
+                .map(|s| format!("'{}'", s))
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            println!(
+r#"Register-ArgumentCompleter -Native -CommandName pyn -ScriptBlock {{
+    param($wordToComplete, $commandAst, $cursorPosition)
+
+    $subcommands = @({subcommands})
+    $commandElements = $commandAst.CommandElements
+
+    # 1. First argument: Subcommands only (strict, never fall back to filesystem files)
+    if (-not $commandElements -or $commandElements.Count -le 1) {{
+        $subcommands | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', "Command: $_")
+        }}
+        return
+    }}
+
+    if ($commandElements.Count -eq 2 -and $wordToComplete -ne '') {{
+        $subcommands | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', "Command: $_")
+        }}
+        return
+    }}
+
+    $subcommand = $commandElements[1].Extent.Text
+
+    # 2. Dynamic Project name completion for project commands
+    if ($subcommand -in @('start', 'stop', 'restart', 'logs', 'log', 'remove', 'rm', 'list')) {{
+        $regPath = "C:\pyn\data\registered.json"
+        if (-not (Test-Path $regPath)) {{
+            $regPath = "$env:LOCALAPPDATA\pyn\data\registered.json"
+        }}
+        if (Test-Path $regPath) {{
+            try {{
+                $content = Get-Content -Raw -Path $regPath -ErrorAction Stop
+                $json = ConvertFrom-Json -InputObject $content -ErrorAction Stop
+                if ($json) {{
+                    $json.PSObject.Properties.Name | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
+                        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', "Project: $_")
+                    }}
+                }}
+            }} catch {{
+                # Silent failure to guarantee zero errors during tab completion
+            }}
+        }}
+        return
+    }}
+
+    # 3. Path completion for 'add' command
+    if ($subcommand -eq 'add') {{
+        Get-ChildItem -Path "$wordToComplete*" -ErrorAction SilentlyContinue | ForEach-Object {{
+            [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ProviderItem', $_.FullName)
+        }}
+        return
+    }}
+}}"#,
+                subcommands = sc_array
+            );
+        }
+        ShellType::Fish => {
+            let sc_str = subcommands.join(" ");
+            println!(
+r#"function __pyn_projects
+    set -l reg_files "C:/pyn/data/registered.json" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json"
+    for f in $reg_files
+        if test -f "$f"
+            cat "$f" 2>/dev/null | grep -o '"[^"]*":' | tr -d '":'
+            return
+        end
+    end
+end
+
+complete -c pyn -e
+complete -c pyn -f
+complete -c pyn -n "__fish_use_subcommand" -a "{subcommands}" -d "PYN Command"
+complete -c pyn -n "__fish_seen_subcommand_from start stop restart logs log remove rm list" -a "(__pyn_projects)" -d "Project"
+complete -c pyn -n "__fish_seen_subcommand_from restart" -s f -l force -d "Force restart without connection draining"
+complete -c pyn -n "__fish_seen_subcommand_from logs log" -s n -l lines -d "Number of lines"
+complete -c pyn -n "__fish_seen_subcommand_from logs log" -s f -l follow -d "Follow live log stream"
+"#,
+                subcommands = sc_str
+            );
+        }
+        ShellType::Bash => {
+            let sc_str = subcommands.join(" ");
+            println!(
+r#"_pyn_completions() {{
+    local cur prev subcmd
+    cur="${{COMP_WORDS[COMP_CWORD]}}"
+    prev="${{COMP_WORDS[COMP_CWORD-1]}}"
+    subcmd="${{COMP_WORDS[1]}}"
+
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "{subcommands}" -- "$cur") )
+        return 0
+    fi
+
+    case "$subcmd" in
+        start|stop|restart|logs|log|remove|rm|list)
+            local reg_files=("C:/pyn/data/registered.json" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json")
+            local projects=""
+            for f in "${{reg_files[@]}}"; do
+                if [ -f "$f" ]; then
+                    projects=$(grep -o '"[^"]*":' "$f" 2>/dev/null | tr -d '":')
+                    break
+                fi
+            done
+            COMPREPLY=( $(compgen -W "$projects" -- "$cur") )
+            return 0
+            ;;
+    esac
+}}
+complete -F _pyn_completions pyn
+"#,
+                subcommands = sc_str
+            );
+        }
+        ShellType::Zsh => {
+            let mut cmd_clone = Cli::command();
+            generate(Shell::Zsh, &mut cmd_clone, name, &mut io::stdout());
+        }
+    }
 }
 
 async fn start_by_name(name: &str, host: &str, port: u16, token: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {

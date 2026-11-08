@@ -75,7 +75,11 @@ Filename: "{sys}\sc.exe"; Parameters: "delete pyn"; Flags: runhidden
 Filename: "{sys}\sc.exe"; Parameters: "create pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; Flags: runhidden
 Filename: "{sys}\sc.exe"; Parameters: "start pyn"; Flags: runhidden
 
-; 3. Launch the desktop GUI on wizard completion (for Full or GUI)
+; 3. Configure PowerShell dynamic tab autocompletion in user profile
+Filename: "{app}\{#MyAppExeName}"; Parameters: "completion --install"; Flags: runhidden; Components: full cli
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force; $paths = @(\""{userdocs}\WindowsPowerShell\Microsoft.PowerShell_profile.ps1\"", \""{userdocs}\PowerShell\Microsoft.PowerShell_profile.ps1\""); foreach ($p in $paths) {{ $dir = Split-Path $p; if (!(Test-Path $dir)) {{ New-Item -ItemType Directory -Force -Path $dir | Out-Null }}; if (!(Test-Path $p)) {{ New-Item -ItemType File -Force -Path $p | Out-Null }}; if ((Get-Content $p -Raw -ErrorAction SilentlyContinue) -notmatch 'pyn completion') {{ Add-Content -Path $p -Value '`nif (Get-Command pyn -ErrorAction SilentlyContinue) {{{{ pyn completion powershell | Out-String | Invoke-Expression }}}} elseif (Test-Path \""{app}\pyn.exe\"") {{{{ & \""{app}\pyn.exe\"" completion powershell | Out-String | Invoke-Expression }}}}' }} }}"""; Flags: runhidden; Components: full cli
+
+; 4. Launch the desktop GUI on wizard completion (for Full or GUI)
 Filename: "{app}\{#MyGuiExeName}"; Description: "Launch PYN Manager"; Flags: nowait postinstall skipifsilent; Components: full gui
 
 [UninstallRun]
