@@ -15,6 +15,7 @@ pub struct PynGuiApp {
     active_health_modal: Option<ProjectStatusDto>,
     active_logs_modal: Option<(String, String)>,
     show_add_modal: bool,
+    logo_texture: egui::TextureHandle,
 
     // Form fields
     form_name: String,
@@ -27,10 +28,29 @@ pub struct PynGuiApp {
 }
 
 impl PynGuiApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg_path = get_default_config_path();
         let cfg = PynConfig::load_from_file(cfg_path).unwrap_or_default();
         let token = get_or_create_auth_token().ok();
+
+        // Load logo with white background for maximum contrast in header
+        let logo_raw = include_bytes!("../../../assets/logo.png");
+        let logo_texture = if let Ok(img) = image::load_from_memory(logo_raw) {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let mut white_pixels = Vec::with_capacity((w * h * 4) as usize);
+            for p in rgba.pixels() {
+                let a = p[3] as f32 / 255.0;
+                let r = ((p[0] as f32 * a) + (255.0 * (1.0 - a))) as u8;
+                let g = ((p[1] as f32 * a) + (255.0 * (1.0 - a))) as u8;
+                let b = ((p[2] as f32 * a) + (255.0 * (1.0 - a))) as u8;
+                white_pixels.extend_from_slice(&[r, g, b, 255]);
+            }
+            let color_image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &white_pixels);
+            cc.egui_ctx.load_texture("pyn_logo_white", color_image, Default::default())
+        } else {
+            cc.egui_ctx.load_texture("pyn_logo_white", egui::ColorImage::example(), Default::default())
+        };
 
         let mut app = Self {
             ipc_host: cfg.ipc_host,
@@ -42,6 +62,7 @@ impl PynGuiApp {
             active_health_modal: None,
             active_logs_modal: None,
             show_add_modal: false,
+            logo_texture,
             form_name: String::new(),
             form_port: "3000".to_string(),
             form_cmd: "node dist/index.js".to_string(),
@@ -122,9 +143,9 @@ impl eframe::App for PynGuiApp {
             .frame(egui::Frame::none().fill(Color32::from_rgb(22, 27, 34)).inner_margin(12.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Logo symbol: Red dot accent + PYN
-                    paint_status_dot(ui, Color32::from_rgb(230, 57, 70), 5.0);
-                    ui.add_space(4.0);
+                    // Custom logo icon with white background (replaces the previous red dot)
+                    ui.image((self.logo_texture.id(), Vec2::new(22.0, 20.0)));
+                    ui.add_space(6.0);
                     ui.label(RichText::new("PYN").color(Color32::WHITE).size(18.0).strong());
                     ui.label(RichText::new("— Process You Need").color(Color32::from_rgb(139, 148, 158)).size(14.0));
 
@@ -181,27 +202,81 @@ impl eframe::App for PynGuiApp {
             });
 
         // Health Modal
+        // Health Modal
         if let Some(modal_proj) = self.active_health_modal.clone() {
-            egui::Window::new(format!("Health Inspector: {}", modal_proj.name))
+            egui::Window::new("Health Inspector")
                 .collapsible(false)
                 .resizable(false)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(Color32::from_rgb(22, 27, 34))
+                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 61)))
+                        .rounding(8.0)
+                        .inner_margin(16.0),
+                )
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_width(360.0);
-                    ui.add_space(8.0);
+                    ui.set_width(380.0);
 
-                    ui.label(RichText::new(format!("Target Endpoint: {}", modal_proj.health_endpoint)).strong());
-                    ui.label(format!("Probe URL: http://127.0.0.1:{}{}", modal_proj.internal_port.unwrap_or(0), modal_proj.health_endpoint));
-                    ui.label(format!("Status: {}", modal_proj.health_status));
-                    if let Some(latency) = modal_proj.health_latency_ms {
-                        ui.label(format!("Round-Trip Latency: {:.1} ms", latency));
-                    }
-                    ui.label(format!("Public Port: :{}", modal_proj.port.unwrap_or(0)));
-                    ui.label(format!("Internal Port: :{}", modal_proj.internal_port.unwrap_or(0)));
+                    // Header row: Project Name + Status Pill
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&modal_proj.name).size(16.0).strong().color(Color32::WHITE));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let is_ok = modal_proj.health_status.contains("200") || modal_proj.health_status.contains("OK");
+                            let (badge_bg, badge_fg, text) = if is_ok {
+                                (Color32::from_rgb(26, 79, 42), Color32::from_rgb(63, 185, 80), format!("● {}", modal_proj.health_status))
+                            } else {
+                                (Color32::from_rgb(73, 23, 23), Color32::from_rgb(248, 81, 73), format!("● {}", modal_proj.health_status))
+                            };
+                            egui::Frame::none()
+                                .fill(badge_bg)
+                                .rounding(4.0)
+                                .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(text).size(11.0).strong().color(badge_fg));
+                                });
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    // Metric key-value grid
+                    egui::Grid::new("health_details_grid")
+                        .spacing([12.0, 10.0])
+                        .min_col_width(110.0)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Probe URL").color(Color32::from_rgb(139, 148, 158)));
+                            let probe_url = format!("http://127.0.0.1:{}{}", modal_proj.internal_port.unwrap_or(0), modal_proj.health_endpoint);
+                            ui.label(RichText::new(probe_url).monospace().color(Color32::from_rgb(88, 166, 255)));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Latency").color(Color32::from_rgb(139, 148, 158)));
+                            if let Some(latency) = modal_proj.health_latency_ms {
+                                ui.label(RichText::new(format!("{:.1} ms", latency)).monospace().color(Color32::from_rgb(46, 160, 67)).strong());
+                            } else {
+                                ui.label(RichText::new("—").color(Color32::from_rgb(110, 118, 129)));
+                            }
+                            ui.end_row();
+
+                            ui.label(RichText::new("Public Port").color(Color32::from_rgb(139, 148, 158)));
+                            ui.label(RichText::new(format!(":{}", modal_proj.port.unwrap_or(0))).monospace().color(Color32::WHITE));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Internal Port").color(Color32::from_rgb(139, 148, 158)));
+                            ui.label(RichText::new(format!(":{}", modal_proj.internal_port.unwrap_or(0))).monospace().color(Color32::from_rgb(88, 166, 255)));
+                            ui.end_row();
+
+                            ui.label(RichText::new("Process ID").color(Color32::from_rgb(139, 148, 158)));
+                            let pid_str = modal_proj.pid.map(|p| p.to_string()).or(modal_proj.container_id).unwrap_or_else(|| "—".to_string());
+                            ui.label(RichText::new(pid_str).monospace().color(Color32::WHITE));
+                            ui.end_row();
+                        });
 
                     ui.add_space(16.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
+                        if ui.button(RichText::new("Close").color(Color32::from_rgb(201, 209, 217))).clicked() {
                             self.active_health_modal = None;
                         }
                     });
@@ -249,107 +324,178 @@ impl eframe::App for PynGuiApp {
 
         // Add Project Modal
         if self.show_add_modal {
-            egui::Window::new("Add New Project")
+            egui::Window::new("Add Project")
                 .collapsible(false)
                 .resizable(false)
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(Color32::from_rgb(22, 27, 34))
+                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 61)))
+                        .rounding(8.0)
+                        .inner_margin(18.0),
+                )
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_width(400.0);
+                    ui.set_width(420.0);
 
-                    ui.label("Project Name:");
-                    ui.text_edit_singleline(&mut self.form_name);
+                    ui.label(RichText::new("Register New Project").size(16.0).strong().color(Color32::WHITE));
+                    ui.label(RichText::new("Add a process or container to PYN daemon").size(12.0).color(Color32::from_rgb(139, 148, 158)));
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
 
-                    ui.add_space(6.0);
-                    ui.label("Public Port:");
-                    ui.text_edit_singleline(&mut self.form_port);
+                    // Row 1: Project Name & Public Port
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Project Name").color(Color32::from_rgb(139, 148, 158)).size(12.0));
+                            ui.add(egui::TextEdit::singleline(&mut self.form_name).hint_text("e.g. backend-api").desired_width(260.0));
+                        });
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("Public Port").color(Color32::from_rgb(139, 148, 158)).size(12.0));
+                            ui.add(egui::TextEdit::singleline(&mut self.form_port).hint_text("3000").desired_width(120.0));
+                        });
+                    });
 
-                    ui.add_space(6.0);
-                    ui.checkbox(&mut self.form_is_docker, "Docker Container Stack");
+                    ui.add_space(12.0);
 
-                    ui.add_space(6.0);
+                    // Row 2: Runtime Segmented Selector
+                    ui.label(RichText::new("Runtime Environment").color(Color32::from_rgb(139, 148, 158)).size(12.0));
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(!self.form_is_docker, "Native Process").clicked() {
+                            self.form_is_docker = false;
+                        }
+                        if ui.selectable_label(self.form_is_docker, "Docker Container").clicked() {
+                            self.form_is_docker = true;
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Row 3: Command or Docker Image
                     if self.form_is_docker {
-                        ui.label("Docker Image:");
+                        ui.label(RichText::new("Docker Image").color(Color32::from_rgb(139, 148, 158)).size(12.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form_cmd)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("e.g. nginx:alpine")
+                                .desired_width(f32::INFINITY),
+                        );
                     } else {
-                        ui.label("Execution Command:");
+                        ui.label(RichText::new("Execution Command").color(Color32::from_rgb(139, 148, 158)).size(12.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form_cmd)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("e.g. node dist/index.js")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Working Directory").color(Color32::from_rgb(139, 148, 158)).size(12.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.form_cwd)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text(".")
+                                .desired_width(f32::INFINITY),
+                        );
                     }
-                    ui.text_edit_singleline(&mut self.form_cmd);
 
-                    ui.add_space(6.0);
-                    ui.label("Working Directory:");
-                    ui.text_edit_singleline(&mut self.form_cwd);
+                    ui.add_space(12.0);
 
-                    ui.add_space(6.0);
-                    ui.label("Health Check Path:");
-                    ui.text_edit_singleline(&mut self.form_health);
+                    // Row 4: Health Check Path
+                    ui.label(RichText::new("Health Check Endpoint").color(Color32::from_rgb(139, 148, 158)).size(12.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.form_health)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("/healthz")
+                            .desired_width(f32::INFINITY),
+                    );
 
                     if let Some(err) = &self.form_error {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(err).color(Color32::from_rgb(218, 54, 51)));
+                        ui.add_space(10.0);
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(73, 23, 23))
+                            .rounding(4.0)
+                            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(format!("Error: {}", err)).color(Color32::from_rgb(248, 81, 73)).size(12.0));
+                            });
                     }
 
                     ui.add_space(16.0);
+                    ui.separator();
+                    ui.add_space(12.0);
+
+                    // Action buttons
                     ui.horizontal(|ui| {
-                        if ui.button(RichText::new("Save & Start").strong()).clicked() {
-                            let port_num = self.form_port.parse::<u16>().unwrap_or(3000);
-                            let cfg = ProjectConfig {
-                                name: self.form_name.clone(),
-                                cwd: self.form_cwd.clone(),
-                                cmd: if self.form_is_docker { None } else { Some(self.form_cmd.clone()) },
-                                port: Some(port_num),
-                                runtime: if self.form_is_docker { Some("docker".to_string()) } else { None },
-                                graceful_restart: true,
-                                restart_on_crash: true,
-                                restart_backoff_seconds: 5,
-                                restart_backoff_factor: 2.0,
-                                max_restarts: 3,
-                                health_check: self.form_health.clone(),
-                                health_check_type: pyn_core::HealthCheckType::Http,
-                                startup_timeout: 45,
-                                drain_timeout: 10,
-                                log_file: None,
-                                env: std::collections::HashMap::new(),
-                                env_file: None,
-                                pre_start: None,
-                                post_start: None,
-                                max_log_mb: 20,
-                                log_backups: 5,
-                                kill_orphans_on_start: true,
-                                max_memory_mb: None,
-                                warning_threshold: 0.8,
-                                restart_threshold: 0.9,
-                                kill_threshold: 1.0,
-                                image: if self.form_is_docker { Some(self.form_cmd.clone()) } else { None },
-                                container_port: None,
-                            };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let save_btn = egui::Button::new(
+                                RichText::new("Save & Start").strong().color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(46, 160, 67))
+                            .min_size(Vec2::new(100.0, 28.0));
 
-                            let body = serde_json::to_value(&cfg).unwrap();
-                            let res = ipc_call(
-                                &self.ipc_host,
-                                self.ipc_port,
-                                "POST",
-                                "/add_project",
-                                self.auth_token.as_deref(),
-                                Some(&body),
-                                5,
-                            );
+                            if ui.add(save_btn).clicked() {
+                                let port_num = self.form_port.parse::<u16>().unwrap_or(3000);
+                                let cfg = ProjectConfig {
+                                    name: self.form_name.clone(),
+                                    cwd: self.form_cwd.clone(),
+                                    cmd: if self.form_is_docker { None } else { Some(self.form_cmd.clone()) },
+                                    port: Some(port_num),
+                                    runtime: if self.form_is_docker { Some("docker".to_string()) } else { None },
+                                    graceful_restart: true,
+                                    restart_on_crash: true,
+                                    restart_backoff_seconds: 5,
+                                    restart_backoff_factor: 2.0,
+                                    max_restarts: 3,
+                                    health_check: self.form_health.clone(),
+                                    health_check_type: pyn_core::HealthCheckType::Http,
+                                    startup_timeout: 45,
+                                    drain_timeout: 10,
+                                    log_file: None,
+                                    env: std::collections::HashMap::new(),
+                                    env_file: None,
+                                    pre_start: None,
+                                    post_start: None,
+                                    max_log_mb: 20,
+                                    log_backups: 5,
+                                    kill_orphans_on_start: true,
+                                    max_memory_mb: None,
+                                    warning_threshold: 0.8,
+                                    restart_threshold: 0.9,
+                                    kill_threshold: 1.0,
+                                    image: if self.form_is_docker { Some(self.form_cmd.clone()) } else { None },
+                                    container_port: None,
+                                };
 
-                            match res {
-                                Ok(_) => {
-                                    let name = self.form_name.clone();
-                                    self.trigger_action("/start", &name);
-                                    self.show_add_modal = false;
-                                    self.form_name.clear();
-                                }
-                                Err(e) => {
-                                    self.form_error = Some(e);
+                                let body = serde_json::to_value(&cfg).unwrap();
+                                let res = ipc_call(
+                                    &self.ipc_host,
+                                    self.ipc_port,
+                                    "POST",
+                                    "/add_project",
+                                    self.auth_token.as_deref(),
+                                    Some(&body),
+                                    5,
+                                );
+
+                                match res {
+                                    Ok(_) => {
+                                        let name = self.form_name.clone();
+                                        self.trigger_action("/start", &name);
+                                        self.show_add_modal = false;
+                                        self.form_name.clear();
+                                    }
+                                    Err(e) => {
+                                        self.form_error = Some(e);
+                                    }
                                 }
                             }
-                        }
 
-                        if ui.button("Cancel").clicked() {
-                            self.show_add_modal = false;
-                            self.form_error = None;
-                        }
+                            if ui.button(RichText::new("Cancel").color(Color32::from_rgb(139, 148, 158))).clicked() {
+                                self.show_add_modal = false;
+                                self.form_error = None;
+                            }
+                        });
                     });
                 });
         }

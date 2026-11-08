@@ -2660,6 +2660,7 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui",
+ "image",
  "pyn-core",
  "pyn-ipc",
  "pyn-process",
