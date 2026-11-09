@@ -12,7 +12,7 @@ use tracing_subscriber::EnvFilter;
 
 use pyn_core::{
     get_default_config_path, get_default_log_dir, get_or_create_auth_token, get_pyn_projects_dir,
-    load_single_project_file, HealthCheckType, ProjectConfig, PynConfig, RegistryManager,
+    load_single_project_file, ProjectConfig, PynConfig, RegistryManager,
 };
 use pyn_ipc::ipc_call;
 
@@ -126,6 +126,13 @@ enum Commands {
     /// Run as Windows Service (invoked by Service Control Manager)
     Service,
 
+    /// Initialize a starter pyn.yaml configuration for the current project
+    Init {
+        /// Force overwrite if pyn.yaml already exists
+        #[arg(short, long)]
+        force: bool,
+    },
+
     /// Generate or install shell autocomplete script
     Completion {
         /// Shell type (defaults to powershell on Windows)
@@ -197,14 +204,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if follow {
-                use std::io::{BufRead, BufReader, Seek, SeekFrom};
-                let mut file = std::fs::File::open(&log_file)?;
-                file.seek(SeekFrom::End(0))?;
+                use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader, SeekFrom};
+                let mut file = match tokio::fs::File::open(&log_file).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("Error opening log file: {}", e);
+                        return Ok(());
+                    }
+                };
+                let _ = file.seek(SeekFrom::End(0)).await;
                 let mut reader = BufReader::new(file);
 
                 loop {
                     let mut line = String::new();
-                    match reader.read_line(&mut line) {
+                    match reader.read_line(&mut line).await {
                         Ok(0) => {
                             tokio::time::sleep(Duration::from_millis(300)).await;
                         }
@@ -342,43 +355,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Flag mode: register directly via flags without requiring pyn.yaml
             if let (Some(proj_name), Some(pub_port)) = (name, port) {
                 let working_dir = cwd
-                    .or_else(|| path.map(|p| p.to_string_lossy().to_string()))
+                    .or_else(|| path.as_ref().map(|p| p.to_string_lossy().to_string()))
                     .unwrap_or_else(|| ".".to_string());
                 let abs_cwd = fs::canonicalize(&working_dir)
                     .unwrap_or_else(|_| PathBuf::from(&working_dir))
                     .to_string_lossy()
                     .to_string();
 
-                let proj_cfg = ProjectConfig {
-                    name: proj_name.clone(),
-                    cwd: abs_cwd,
+                let mut proj_cfg = ProjectConfig::for_runtime(
+                    proj_name.clone(),
+                    abs_cwd,
+                    pub_port,
+                    runtime.as_deref().unwrap_or("app"),
                     cmd,
-                    port: Some(pub_port),
-                    runtime,
-                    graceful_restart: true,
-                    restart_on_crash: true,
-                    restart_backoff_seconds: 5,
-                    restart_backoff_factor: 2.0,
-                    max_restarts: 3,
-                    health_check: health_check.unwrap_or_else(|| "/".to_string()),
-                    health_check_type: HealthCheckType::Http,
-                    startup_timeout: 45,
-                    drain_timeout: 10,
-                    log_file: Some(get_default_log_dir().join(format!("{}.log", proj_name))),
-                    env: std::collections::HashMap::new(),
-                    env_file: None,
-                    pre_start: None,
-                    post_start: None,
-                    max_log_mb: 20,
-                    log_backups: 5,
-                    kill_orphans_on_start: true,
-                    max_memory_mb: None,
-                    warning_threshold: 0.8,
-                    restart_threshold: 0.9,
-                    kill_threshold: 1.0,
-                    image,
-                    container_port: None,
-                };
+                );
+                if let Some(h) = health_check {
+                    proj_cfg.health_check = h;
+                }
+                if let Some(img) = image {
+                    proj_cfg.image = Some(img);
+                    proj_cfg.runtime = Some("docker".to_string());
+                }
+                proj_cfg.log_file = Some(get_default_log_dir().join(format!("{}.log", proj_name)));
 
                 // Persist to standalone projects storage
                 let yaml_content = serde_yaml::to_string(&proj_cfg)?;
@@ -408,31 +406,79 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            // Path mode: register from a directory or specific YAML file path
-            if let Some(p) = path {
-                let target_file = if p.is_file() {
-                    p.clone()
-                } else if p.join("pyn.yaml").exists() {
-                    p.join("pyn.yaml")
-                } else if p.join("pyn.yml").exists() {
-                    p.join("pyn.yml")
+            // Path mode: register from a directory or specific YAML file path (defaults to current dir ".")
+            let target_path = path.unwrap_or_else(|| PathBuf::from("."));
+
+            // 1. Check if it's a Docker Compose file
+            let is_compose = if target_path.is_file() {
+                let fname = target_path.file_name().and_then(|f| f.to_str()).unwrap_or("");
+                fname == "docker-compose.yml" || fname == "docker.yaml" || fname == "docker-compose.yaml"
+            } else {
+                target_path.join("docker-compose.yml").exists()
+                    || target_path.join("docker.yaml").exists()
+                    || target_path.join("docker-compose.yaml").exists()
+            };
+
+            if is_compose {
+                let compose_file = if target_path.is_file() {
+                    target_path.clone()
+                } else if target_path.join("docker-compose.yml").exists() {
+                    target_path.join("docker-compose.yml")
+                } else if target_path.join("docker.yaml").exists() {
+                    target_path.join("docker.yaml")
                 } else {
-                    eprintln!(
-                        "{} No pyn.yaml found at {:?}\n\nEither create a pyn.yaml at that path or register with flags:\n  {}",
-                        "[pyn] ERROR:".red().bold(),
-                        p,
-                        "pyn add --name <name> --port <port> --cmd \"<cmd>\"".cyan()
-                    );
-                    std::process::exit(1);
+                    target_path.join("docker-compose.yaml")
                 };
 
-                match load_single_project_file(&target_file) {
+                let log_dir = get_default_log_dir();
+                match pyn_core::parse_docker_compose(&compose_file, &log_dir) {
+                    Ok(services) => {
+                        if services.is_empty() {
+                            eprintln!("{} No services found in {:?}", "[pyn] ERROR:".red().bold(), compose_file);
+                            std::process::exit(1);
+                        }
+                        let reg = RegistryManager::new(None);
+                        for (s_name, s_cfg) in services {
+                            let _ = reg.register(&s_name, &compose_file);
+                            let body = serde_json::to_value(&s_cfg)?;
+                            let _ = ipc_call(&host, ipc_port, "POST", "/add_project", token.as_deref(), Some(&body), 10);
+                            println!(
+                                "{} Added Docker service '{}' from {:?} on public port :{}\n  To start it: {}",
+                                "✓".green().bold(),
+                                s_name.bold(),
+                                compose_file,
+                                s_cfg.port.unwrap_or(3000),
+                                format!("pyn start {}", s_name).cyan()
+                            );
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        eprintln!("{} Failed to parse Docker Compose file {:?}: {}", "[pyn] ERROR:".red().bold(), compose_file, e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            // 2. Check if it's an explicit pyn.yaml / pyn.yml
+            let target_file = if target_path.is_file() {
+                Some(target_path.clone())
+            } else if target_path.join("pyn.yaml").exists() {
+                Some(target_path.join("pyn.yaml"))
+            } else if target_path.join("pyn.yml").exists() {
+                Some(target_path.join("pyn.yml"))
+            } else {
+                None
+            };
+
+            if let Some(tf) = target_file {
+                match load_single_project_file(&tf) {
                     Ok(proj_cfg) => {
                         let name = proj_cfg.name.clone();
                         let pub_port = proj_cfg.port.unwrap_or(3000);
 
                         let reg = RegistryManager::new(None);
-                        reg.register(&name, &target_file)?;
+                        reg.register(&name, &tf)?;
 
                         let body = serde_json::to_value(&proj_cfg)?;
                         match ipc_call(&host, ipc_port, "POST", "/add_project", token.as_deref(), Some(&body), 10) {
@@ -441,7 +487,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     "{} Added project '{}' from {:?} on public port :{}\n  To start it: {}",
                                     "✓".green().bold(),
                                     name.bold(),
-                                    target_file,
+                                    tf,
                                     pub_port,
                                     format!("pyn start {}", name).cyan()
                                 );
@@ -453,18 +499,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Err(e) => {
-                        eprintln!("{} Failed to parse config from {:?}: {}", "[pyn] ERROR:".red().bold(), target_file, e);
+                        eprintln!("{} Failed to parse config from {:?}: {}", "[pyn] ERROR:".red().bold(), tf, e);
                         std::process::exit(1);
                     }
                 }
                 return Ok(());
             }
 
-            // Bare 'pyn add' without arguments
+            // 3. Auto-detect project runtime in directory (Node.js, Python, Go, Rust, Java, Static, Dockerfile)
+            if target_path.is_dir() {
+                match pyn_core::auto_detect_project_in_dir(&target_path) {
+                    Ok(proj_cfg) => {
+                        let name = proj_cfg.name.clone();
+                        let pub_port = proj_cfg.port.unwrap_or(3000);
+                        let yaml_content = serde_yaml::to_string(&proj_cfg)?;
+                        let save_path = target_path.join("pyn.yaml");
+                        let _ = fs::write(&save_path, yaml_content);
+
+                        let reg = RegistryManager::new(None);
+                        reg.register(&name, &save_path)?;
+
+                        let body = serde_json::to_value(&proj_cfg)?;
+                        match ipc_call(&host, ipc_port, "POST", "/add_project", token.as_deref(), Some(&body), 10) {
+                            Ok(_) => {
+                                println!(
+                                    "{} Auto-detected {} project '{}' and generated {:?}\n  Public port: :{}\n  To start it: {}",
+                                    "✓".green().bold(),
+                                    proj_cfg.runtime.as_deref().unwrap_or("app").cyan(),
+                                    name.bold(),
+                                    save_path,
+                                    pub_port,
+                                    format!("pyn start {}", name).cyan()
+                                );
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                eprintln!("{} Failed to add project: {}", "[pyn] ERROR:".red().bold(), e);
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("{} Could not auto-detect project in {:?}: {}", "[pyn] ERROR:".red().bold(), target_path, e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+
             eprintln!(
-                "{} Please specify a path (e.g. '{}') or provide --name and --port flags:\n  {}",
+                "{} Could not add project from {:?}. Provide flags or create pyn.yaml:\n  {}",
                 "[pyn] ERROR:".red().bold(),
-                "pyn add .".cyan(),
+                target_path,
                 "pyn add --name <name> --port <port> --cmd \"<cmd>\"".cyan()
             );
             std::process::exit(1);
@@ -578,6 +663,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 print_completion(target_shell);
             }
         }
+        Commands::Init { force } => {
+            let cwd = env::current_dir()?;
+            let target_file = cwd.join("pyn.yaml");
+            if target_file.exists() && !force {
+                eprintln!("{} pyn.yaml already exists in {:?}. Use '--force' to overwrite.", "[pyn] WARNING:".yellow().bold(), cwd);
+                return Ok(());
+            }
+
+            match pyn_core::auto_detect_project_in_dir(&cwd) {
+                Ok(cfg) => {
+                    let content = serde_yaml::to_string(&cfg)?;
+                    fs::write(&target_file, content)?;
+                    println!(
+                        "{} Generated pyn.yaml for {} project '{}' at {:?}",
+                        "✓".green().bold(),
+                        cfg.runtime.as_deref().unwrap_or("app").cyan(),
+                        cfg.name.bold(),
+                        target_file
+                    );
+                }
+                Err(_) => {
+                    let folder_name = cwd.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "app".to_string());
+                    let default_cfg = pyn_core::ProjectConfig::for_runtime(
+                        folder_name,
+                        ".".to_string(),
+                        pyn_core::find_free_public_port(3000),
+                        "node",
+                        Some("node server.js".to_string()),
+                    );
+                    let content = serde_yaml::to_string(&default_cfg)?;
+                    fs::write(&target_file, content)?;
+                    println!("{} Generated starter pyn.yaml template at {:?}", "✓".green().bold(), target_file);
+                }
+            }
+        }
     }
 
     Ok(())
@@ -639,7 +759,7 @@ fn install_completion(shell: ShellType) -> Result<(), Box<dyn std::error::Error>
             if !existing.contains("pyn completion") {
                 let mut new_content = existing;
                 new_content.push_str(hook);
-                let _ = std::fs::write(&bashrc, new_content)?;
+                std::fs::write(&bashrc, new_content)?;
                 println!("{} Installed completion in {:?}", "✓".green().bold(), bashrc);
             } else {
                 println!("{} Completion already installed in {:?}", "●".green().bold(), bashrc);
@@ -653,7 +773,7 @@ fn install_completion(shell: ShellType) -> Result<(), Box<dyn std::error::Error>
             if !existing.contains("pyn completion") {
                 let mut new_content = existing;
                 new_content.push_str(hook);
-                let _ = std::fs::write(&zshrc, new_content)?;
+                std::fs::write(&zshrc, new_content)?;
                 println!("{} Installed completion in {:?}", "✓".green().bold(), zshrc);
             } else {
                 println!("{} Completion already installed in {:?}", "●".green().bold(), zshrc);
