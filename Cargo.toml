@@ -17,7 +17,7 @@ authors = ["PYN Contributors"]
 license = "MIT"
 
 [workspace.dependencies]
-tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "net", "process", "signal", "time", "io-util", "sync"] }
+tokio = { version = "1.38", features = ["rt-multi-thread", "macros", "net", "process", "signal", "time", "io-util", "sync", "fs"] }
 tokio-util = "0.7"
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
