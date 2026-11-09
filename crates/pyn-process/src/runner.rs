@@ -29,15 +29,15 @@ impl RunningProcess {
             info!("[{}] Running pre_start hook: {}", config.name, pre_cmd);
             let status = run_shell_command(pre_cmd, &config.cwd, &config.env).await?;
             if !status.success() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("pre_start hook failed with exit status {:?}", status.code()),
-                ));
+                return Err(std::io::Error::other(format!(
+                    "pre_start hook failed with exit status {:?}",
+                    status.code()
+                )));
             }
         }
 
         // 2. Prepare log file
-        let stdout_stdio = if let Some(log_path) = &config.log_file {
+        let (stdout_stdio, stderr_stdio) = if let Some(log_path) = &config.log_file {
             if let Some(parent) = log_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -45,19 +45,10 @@ impl RunningProcess {
                 .create(true)
                 .append(true)
                 .open(log_path)?;
-            Stdio::from(file)
+            let file_clone = file.try_clone()?;
+            (Stdio::from(file), Stdio::from(file_clone))
         } else {
-            Stdio::null()
-        };
-
-        let stderr_stdio = if let Some(log_path) = &config.log_file {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_path)?;
-            Stdio::from(file)
-        } else {
-            Stdio::null()
+            (Stdio::null(), Stdio::null())
         };
 
         // 3. Command enrichment
@@ -117,13 +108,15 @@ impl RunningProcess {
         })
     }
 
-    pub async fn terminate(&mut self, _drain_secs: u64) {
-        info!("[{}] Terminating process (PID: {})...", self.name, self.pid);
+    pub async fn terminate(&mut self, drain_secs: u64) {
+        info!("[{}] Terminating process (PID: {}, drain: {}s)...", self.name, self.pid, drain_secs);
 
         #[cfg(windows)]
         {
-            // On Windows, the Job Object automatically terminates on close.
-            // Also invoke child.kill() to notify immediately.
+            if drain_secs > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(drain_secs)).await;
+            }
+            // On Windows, Job Object or kill will terminate process tree
             let _ = self.child.kill().await;
         }
 
@@ -132,14 +125,14 @@ impl RunningProcess {
             use crate::unix_subreaper::subreaper::kill_process_group;
             kill_process_group(self.pid, false); // SIGTERM
 
-            let drain = tokio::time::sleep(Duration::from_secs(drain_secs));
+            let drain = tokio::time::sleep(std::time::Duration::from_secs(drain_secs));
             tokio::select! {
                 _ = self.child.wait() => {
                     info!("[{}] Process exited gracefully", self.name);
                     return;
                 }
                 _ = drain => {
-                    warn!("[{}] Drain timeout expired, sending SIGKILL", self.name);
+                    warn!("[{}] Drain timeout {}s expired, sending SIGKILL", self.name, drain_secs);
                     kill_process_group(self.pid, true);
                     let _ = self.child.wait().await;
                 }
