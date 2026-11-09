@@ -17,19 +17,14 @@ pub enum ConfigError {
     Validation(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum HealthCheckType {
+    #[default]
     Tcp,
     Http,
     Https,
     None,
-}
-
-impl Default for HealthCheckType {
-    fn default() -> Self {
-        HealthCheckType::Tcp
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,40 +243,30 @@ pub fn load_single_project_file<P: AsRef<Path>>(path: P) -> Result<ProjectConfig
     Err(ConfigError::Validation(format!("Could not parse valid project configuration from {:?}", p)))
 }
 
-/// Auto-detects runtime, framework, and command in a given folder with zero prior configuration.
-pub fn auto_detect_project_in_dir(dir: &Path) -> Result<ProjectConfig, ConfigError> {
-    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let folder_name = canonical
-        .file_name()
-        .map(|f| f.to_string_lossy().to_string())
-        .unwrap_or_else(|| "app".to_string());
+impl ProjectConfig {
+    pub fn for_runtime(name: String, cwd: String, port: u16, runtime: &str, cmd: Option<String>) -> Self {
+        let (health_type, startup_timeout) = match runtime {
+            "node" | "python" | "static" => (HealthCheckType::Http, 45),
+            "rust" | "go" => (HealthCheckType::Tcp, 45),
+            "java" | "dotnet" => (HealthCheckType::Http, 90),
+            "docker" => (HealthCheckType::Http, 60),
+            _ => (HealthCheckType::Tcp, 45),
+        };
 
-    // 1. Check for existing pyn.yaml
-    let pyn_yaml = canonical.join("pyn.yaml");
-    if pyn_yaml.exists() {
-        return load_single_project_file(&pyn_yaml);
-    }
-
-    let free_port = find_free_public_port(3000);
-    let cwd_str = canonical.to_string_lossy().to_string();
-
-    // 2. Node.js
-    let pkg_json = canonical.join("package.json");
-    if pkg_json.exists() {
-        return Ok(ProjectConfig {
-            name: folder_name,
-            cwd: cwd_str,
-            cmd: Some("npm start".to_string()),
-            port: Some(free_port),
-            runtime: Some("node".to_string()),
+        ProjectConfig {
+            name,
+            cwd,
+            cmd,
+            port: Some(port),
+            runtime: Some(runtime.to_string()),
             graceful_restart: true,
             restart_on_crash: true,
             restart_backoff_seconds: 5,
             restart_backoff_factor: 2.0,
             max_restarts: 3,
             health_check: "/".to_string(),
-            health_check_type: HealthCheckType::Http,
-            startup_timeout: 45,
+            health_check_type: health_type,
+            startup_timeout,
             drain_timeout: 10,
             log_file: None,
             env: HashMap::new(),
@@ -291,16 +276,58 @@ pub fn auto_detect_project_in_dir(dir: &Path) -> Result<ProjectConfig, ConfigErr
             max_log_mb: 20,
             log_backups: 5,
             kill_orphans_on_start: true,
-            max_memory_mb: None,
+            max_memory_mb: Some(512.0),
             warning_threshold: 0.8,
             restart_threshold: 0.9,
             kill_threshold: 1.0,
             image: None,
             container_port: None,
-        });
+        }
+    }
+}
+
+/// Auto-detects runtime, framework, and command in a given folder with zero prior configuration.
+pub fn auto_detect_project_in_dir(dir: &Path) -> Result<ProjectConfig, ConfigError> {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let folder_name = canonical
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| "app".to_string());
+
+    // 1. Check for existing pyn.yaml / pyn.yml
+    let pyn_yaml = canonical.join("pyn.yaml");
+    if pyn_yaml.exists() {
+        return load_single_project_file(&pyn_yaml);
+    }
+    let pyn_yml = canonical.join("pyn.yml");
+    if pyn_yml.exists() {
+        return load_single_project_file(&pyn_yml);
     }
 
-    // 3. Python (FastAPI / Django / Flask)
+    let free_port = find_free_public_port(3000);
+    let cwd_str = canonical.to_string_lossy().to_string();
+
+    // 2. Dockerfile
+    if canonical.join("Dockerfile").exists() {
+        let mut cfg = ProjectConfig::for_runtime(folder_name.clone(), cwd_str, free_port, "docker", None);
+        cfg.image = Some(format!("{}:latest", folder_name));
+        cfg.container_port = Some(free_port);
+        return Ok(cfg);
+    }
+
+    // 3. Node.js
+    let pkg_json = canonical.join("package.json");
+    if pkg_json.exists() {
+        return Ok(ProjectConfig::for_runtime(
+            folder_name,
+            cwd_str,
+            free_port,
+            "node",
+            Some("npm start".to_string()),
+        ));
+    }
+
+    // 4. Python (FastAPI / Django / Flask)
     if canonical.join("manage.py").exists() || canonical.join("requirements.txt").exists() || canonical.join("pyproject.toml").exists() {
         let cmd = if canonical.join("manage.py").exists() {
             "python manage.py runserver 0.0.0.0:{port}".to_string()
@@ -310,138 +337,46 @@ pub fn auto_detect_project_in_dir(dir: &Path) -> Result<ProjectConfig, ConfigErr
             "python app.py".to_string()
         };
 
-        return Ok(ProjectConfig {
-            name: folder_name,
-            cwd: cwd_str,
-            cmd: Some(cmd),
-            port: Some(free_port),
-            runtime: Some("python".to_string()),
-            graceful_restart: true,
-            restart_on_crash: true,
-            restart_backoff_seconds: 5,
-            restart_backoff_factor: 2.0,
-            max_restarts: 3,
-            health_check: "/".to_string(),
-            health_check_type: HealthCheckType::Http,
-            startup_timeout: 45,
-            drain_timeout: 10,
-            log_file: None,
-            env: HashMap::new(),
-            env_file: None,
-            pre_start: None,
-            post_start: None,
-            max_log_mb: 20,
-            log_backups: 5,
-            kill_orphans_on_start: true,
-            max_memory_mb: None,
-            warning_threshold: 0.8,
-            restart_threshold: 0.9,
-            kill_threshold: 1.0,
-            image: None,
-            container_port: None,
-        });
+        return Ok(ProjectConfig::for_runtime(
+            folder_name,
+            cwd_str,
+            free_port,
+            "python",
+            Some(cmd),
+        ));
     }
 
-    // 4. Rust
+    // 5. Rust
     if canonical.join("Cargo.toml").exists() {
-        return Ok(ProjectConfig {
-            name: folder_name,
-            cwd: cwd_str,
-            cmd: Some("cargo run".to_string()),
-            port: Some(free_port),
-            runtime: Some("rust".to_string()),
-            graceful_restart: true,
-            restart_on_crash: true,
-            restart_backoff_seconds: 5,
-            restart_backoff_factor: 2.0,
-            max_restarts: 3,
-            health_check: "/".to_string(),
-            health_check_type: HealthCheckType::Tcp,
-            startup_timeout: 60,
-            drain_timeout: 10,
-            log_file: None,
-            env: HashMap::new(),
-            env_file: None,
-            pre_start: None,
-            post_start: None,
-            max_log_mb: 20,
-            log_backups: 5,
-            kill_orphans_on_start: true,
-            max_memory_mb: None,
-            warning_threshold: 0.8,
-            restart_threshold: 0.9,
-            kill_threshold: 1.0,
-            image: None,
-            container_port: None,
-        });
+        return Ok(ProjectConfig::for_runtime(
+            folder_name,
+            cwd_str,
+            free_port,
+            "rust",
+            Some("cargo run".to_string()),
+        ));
     }
 
-    // 5. Go
+    // 6. Go
     if canonical.join("go.mod").exists() {
-        return Ok(ProjectConfig {
-            name: folder_name,
-            cwd: cwd_str,
-            cmd: Some("go run .".to_string()),
-            port: Some(free_port),
-            runtime: Some("go".to_string()),
-            graceful_restart: true,
-            restart_on_crash: true,
-            restart_backoff_seconds: 5,
-            restart_backoff_factor: 2.0,
-            max_restarts: 3,
-            health_check: "/".to_string(),
-            health_check_type: HealthCheckType::Tcp,
-            startup_timeout: 45,
-            drain_timeout: 10,
-            log_file: None,
-            env: HashMap::new(),
-            env_file: None,
-            pre_start: None,
-            post_start: None,
-            max_log_mb: 20,
-            log_backups: 5,
-            kill_orphans_on_start: true,
-            max_memory_mb: None,
-            warning_threshold: 0.8,
-            restart_threshold: 0.9,
-            kill_threshold: 1.0,
-            image: None,
-            container_port: None,
-        });
+        return Ok(ProjectConfig::for_runtime(
+            folder_name,
+            cwd_str,
+            free_port,
+            "go",
+            Some("go run .".to_string()),
+        ));
     }
 
-    // 6. Static Site
+    // 7. Static Site
     if canonical.join("index.html").exists() {
-        return Ok(ProjectConfig {
-            name: folder_name,
-            cwd: cwd_str,
-            cmd: None,
-            port: Some(free_port),
-            runtime: Some("static".to_string()),
-            graceful_restart: true,
-            restart_on_crash: true,
-            restart_backoff_seconds: 5,
-            restart_backoff_factor: 2.0,
-            max_restarts: 3,
-            health_check: "/".to_string(),
-            health_check_type: HealthCheckType::Http,
-            startup_timeout: 15,
-            drain_timeout: 5,
-            log_file: None,
-            env: HashMap::new(),
-            env_file: None,
-            pre_start: None,
-            post_start: None,
-            max_log_mb: 20,
-            log_backups: 5,
-            kill_orphans_on_start: true,
-            max_memory_mb: None,
-            warning_threshold: 0.8,
-            restart_threshold: 0.9,
-            kill_threshold: 1.0,
-            image: None,
-            container_port: None,
-        });
+        return Ok(ProjectConfig::for_runtime(
+            folder_name,
+            cwd_str,
+            free_port,
+            "static",
+            None,
+        ));
     }
 
     Err(ConfigError::Validation(format!(
@@ -538,5 +473,45 @@ max_memory_mb: 1024.0
 "#;
         let cfg_custom: ProjectConfig = serde_yaml::from_str(yaml_custom_mem).expect("Failed to parse custom mem YAML");
         assert_eq!(cfg_custom.max_memory_mb, Some(1024.0));
+    }
+
+    #[test]
+    fn test_project_config_for_runtime() {
+        let node_cfg = ProjectConfig::for_runtime(
+            "my-node".to_string(),
+            "/app".to_string(),
+            3000,
+            "node",
+            Some("npm start".to_string()),
+        );
+        assert_eq!(node_cfg.name, "my-node");
+        assert_eq!(node_cfg.port, Some(3000));
+        assert_eq!(node_cfg.runtime.as_deref(), Some("node"));
+        assert_eq!(node_cfg.health_check_type, HealthCheckType::Http);
+
+        let go_cfg = ProjectConfig::for_runtime(
+            "my-go".to_string(),
+            "/app".to_string(),
+            8080,
+            "go",
+            Some("go run .".to_string()),
+        );
+        assert_eq!(go_cfg.health_check_type, HealthCheckType::Tcp);
+    }
+
+    #[test]
+    fn test_load_env_file() {
+        let temp_dir = std::env::temp_dir().join(format!("pyn_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+        let env_file = temp_dir.join(".env");
+        let env_content = "PORT=4000\n# Comment\nAPP_NAME=\"my-test-app\"\nexport DEBUG=true # debug mode\n";
+        fs::write(&env_file, env_content).unwrap();
+
+        let env_vars = load_env_file(&env_file);
+        assert_eq!(env_vars.get("PORT").map(|s| s.as_str()), Some("4000"));
+        assert_eq!(env_vars.get("APP_NAME").map(|s| s.as_str()), Some("my-test-app"));
+        assert_eq!(env_vars.get("DEBUG").map(|s| s.as_str()), Some("true"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }
