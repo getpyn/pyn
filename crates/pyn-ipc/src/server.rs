@@ -54,13 +54,48 @@ async fn handle_ipc_client(
     supervisor: Arc<Supervisor>,
     auth_token: String,
 ) {
-    let mut buffer = [0u8; 4096];
-    let n = match stream.read(&mut buffer).await {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
+    let mut buffer = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0;
 
-    let request_str = String::from_utf8_lossy(&buffer[..n]);
+    // Read until headers end
+    while header_end.is_none() {
+        let n = match stream.read(&mut chunk).await {
+            Ok(n) if n > 0 => n,
+            _ => return,
+        };
+        buffer.extend_from_slice(&chunk[..n]);
+        if buffer.len() > 10 * 1024 * 1024 { // 10 MB safety ceiling
+            return;
+        }
+        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = Some(pos);
+            let header_str = String::from_utf8_lossy(&buffer[..pos]);
+            for line in header_str.lines() {
+                if let Some(val) = line.strip_prefix("Content-Length:") {
+                    content_length = val.trim().parse::<usize>().unwrap_or(0);
+                    break;
+                }
+            }
+        }
+    }
+
+    let header_pos = header_end.unwrap();
+    let body_start = header_pos + 4;
+    let required_len = body_start + content_length;
+
+    // Read remaining body if needed
+    while buffer.len() < required_len {
+        let to_read = (required_len - buffer.len()).min(chunk.len());
+        let n = match stream.read(&mut chunk[..to_read]).await {
+            Ok(n) if n > 0 => n,
+            _ => break,
+        };
+        buffer.extend_from_slice(&chunk[..n]);
+    }
+
+    let request_str = String::from_utf8_lossy(&buffer[..header_pos]);
     let mut lines = request_str.lines();
 
     let request_line = match lines.next() {
@@ -77,10 +112,7 @@ async fn handle_ipc_client(
 
     // Auth check
     let mut authed = false;
-    for line in lines.by_ref() {
-        if line.is_empty() {
-            break;
-        }
+    for line in lines {
         if let Some(token_val) = line.strip_prefix("X-Auth-Token:") {
             if token_val.trim() == auth_token {
                 authed = true;
@@ -94,9 +126,12 @@ async fn handle_ipc_client(
         return;
     }
 
-    // Body parsing
-    let body_str = request_str.split("\r\n\r\n").nth(1).unwrap_or("");
-    let body_json: serde_json::Value = serde_json::from_str(body_str).unwrap_or(serde_json::Value::Null);
+    let body_slice = if buffer.len() >= body_start {
+        &buffer[body_start..]
+    } else {
+        &[]
+    };
+    let body_json: serde_json::Value = serde_json::from_slice(body_slice).unwrap_or(serde_json::Value::Null);
 
     match (method, path) {
         ("GET", "/status") => {
