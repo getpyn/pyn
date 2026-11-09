@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tracing::debug;
 
 #[derive(Debug, Clone)]
@@ -42,17 +43,15 @@ impl PortAllocator {
         }
     }
 
-    pub fn allocate(&self) -> Option<u16> {
-        let exclude = self.exclude_ports.lock().unwrap();
-        let mut allocated = self.allocated_ports.lock().unwrap();
+    pub async fn allocate(&self) -> Option<u16> {
+        let exclude = self.exclude_ports.lock().await;
+        let mut allocated = self.allocated_ports.lock().await;
 
         for port in self.start_port..=self.end_port {
-            if !exclude.contains(&port) && !allocated.contains(&port) {
-                if Self::is_port_free(port) {
-                    allocated.insert(port);
-                    debug!("Allocated internal port: {}", port);
-                    return Some(port);
-                }
+            if !exclude.contains(&port) && !allocated.contains(&port) && Self::is_port_free(port) {
+                allocated.insert(port);
+                debug!("Allocated internal port: {}", port);
+                return Some(port);
             }
         }
         None
@@ -63,7 +62,7 @@ impl PortAllocator {
         // Delay release by 3 seconds to avoid TIME_WAIT socket binding clashes
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let mut set = allocated.lock().unwrap();
+            let mut set = allocated.lock().await;
             set.remove(&port);
             debug!("Released internal port: {}", port);
         });
