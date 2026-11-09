@@ -47,7 +47,13 @@ pub async fn run_daemon() -> Result<(), anyhow::Error> {
     // Load registered project-local configs
     let registry = pyn_core::RegistryManager::new(None);
     for (name, path) in registry.list() {
-        if let Ok(proj_cfg) = pyn_core::load_single_project_file(&path) {
+        if path.is_file() && (path.ends_with("docker-compose.yml") || path.ends_with("docker.yaml") || path.ends_with("docker-compose.yaml")) {
+            if let Ok(compose_projects) = parse_docker_compose(&path, &config.log_dir) {
+                for (c_name, c_cfg) in compose_projects {
+                    config.projects.insert(c_name, c_cfg);
+                }
+            }
+        } else if let Ok(proj_cfg) = pyn_core::load_single_project_file(&path) {
             info!("Loaded registered project '{}' from {:?}", name, path);
             config.projects.insert(name, proj_cfg);
         }
@@ -81,10 +87,12 @@ pub async fn run_daemon() -> Result<(), anyhow::Error> {
 
     // Start automated memory guardian loop (enforces RAM ceiling and auto-recycles memory leaks)
     Supervisor::start_memory_guardian(Arc::clone(&supervisor));
+    // Start automated liveness check and latency probe loop
+    Supervisor::start_liveness_checker(Arc::clone(&supervisor));
 
     // Auto-start projects that were marked RUNNING
-    for (name, _) in &config.projects {
-        if state_manager.get_target_state(name) == TargetState::Running {
+    for name in config.projects.keys() {
+        if state_manager.get_target_state(name).await == TargetState::Running {
             let sup = Arc::clone(&supervisor);
             let n = name.clone();
             tokio::spawn(async move {
