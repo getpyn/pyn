@@ -166,6 +166,62 @@ async fn handle_ipc_client(
                 Err(e) => send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await,
             }
         }
+        ("POST", "/deploy") => {
+            let image = match body_json["image"].as_str() {
+                Some(img) => img.to_string(),
+                None => {
+                    send_response(&mut stream, 400, "Bad Request", json!({"error": "image is required"})).await;
+                    return;
+                }
+            };
+            let project = body_json["project"].as_str().unwrap_or("").trim().to_string();
+            if project.is_empty() {
+                send_response(&mut stream, 400, "Bad Request", json!({"error": "project name is required"})).await;
+                return;
+            }
+
+            let port = body_json["port"].as_u64().unwrap_or(3000) as u16;
+            let health_check = body_json["health_check"].as_str().unwrap_or("/").to_string();
+            let container_port = body_json["container_port"].as_u64().map(|p| p as u16);
+
+            // Auto-register if not already known to the supervisor
+            let status_list = supervisor.get_status_list().await;
+            let is_known = status_list.iter().any(|p| p.name == project);
+            if !is_known {
+                let cfg = pyn_core::ProjectConfig {
+                    name: project.clone(),
+                    image: Some(image.clone()),
+                    port: Some(port),
+                    container_port,
+                    health_check: health_check.clone(),
+                    health_check_type: pyn_core::HealthCheckType::Http,
+                    runtime: Some("docker".to_string()),
+                    graceful_restart: true,
+                    restart_on_crash: true,
+                    startup_timeout: 120,
+                    ..Default::default()
+                };
+                if let Err(e) = supervisor.add_project(cfg).await {
+                    send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await;
+                    return;
+                }
+            }
+
+            // Start if not running, otherwise zero-downtime swap
+            let status_list = supervisor.get_status_list().await;
+            let is_running = status_list.iter().any(|p| p.name == project && p.status == "RUNNING");
+
+            let result = if is_running {
+                supervisor.restart_project(&project, false, Some(&image)).await
+            } else {
+                supervisor.start_project(&project).await
+            };
+
+            match result {
+                Ok(_) => send_response(&mut stream, 200, "OK", json!({"status": "deployed", "project": project, "image": image})).await,
+                Err(e) => send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await,
+            }
+        }
         ("POST", "/add_project") => {
             match serde_json::from_value::<pyn_core::ProjectConfig>(body_json.clone()) {
                 Ok(cfg) => {

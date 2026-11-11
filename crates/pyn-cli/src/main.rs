@@ -133,6 +133,28 @@ enum Commands {
         force: bool,
     },
 
+    /// Pull a Docker image and do a zero-downtime deploy (CI/CD friendly)
+    Deploy {
+        /// Docker image to deploy (e.g. myuser/api:latest)
+        image: String,
+
+        /// Project name to track this deployment under (required)
+        #[arg(long)]
+        name: String,
+
+        /// Public port to expose (required on first deploy, remembered after)
+        #[arg(long)]
+        port: Option<u16>,
+
+        /// Port your app listens on inside the container (defaults to same as --port)
+        #[arg(long)]
+        container_port: Option<u16>,
+
+        /// Health check endpoint path (default: "/")
+        #[arg(long)]
+        health_check: Option<String>,
+    },
+
     /// Generate or install shell autocomplete script
     Completion {
         /// Shell type (defaults to powershell on Windows)
@@ -695,6 +717,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let content = serde_yaml::to_string(&default_cfg)?;
                     fs::write(&target_file, content)?;
                     println!("{} Generated starter pyn.yaml template at {:?}", "✓".green().bold(), target_file);
+                }
+            }
+        }
+        Commands::Deploy { image, name, port, container_port, health_check } => {
+            let (host, ipc_port, token) = ensure_daemon_running().await?;
+
+            let pub_port = port.unwrap_or(3000);
+            let health = health_check.unwrap_or_else(|| "/".to_string());
+
+            let body = json!({
+                "image": image,
+                "project": name,
+                "port": pub_port,
+                "container_port": container_port,
+                "health_check": health,
+            });
+
+            println!(
+                "{} Deploying '{}' → {} (port :{}) ...",
+                "[pyn]".green().bold(), name.bold(), image.cyan(), pub_port
+            );
+
+            // Deploy can take a while: pull + health check. Use a generous timeout.
+            match ipc_call(&host, ipc_port, "POST", "/deploy", token.as_deref(), Some(&body), 180) {
+                Ok(_) => {
+                    println!(
+                        "{} '{}' deployed successfully — zero downtime",
+                        "✓".green().bold(), name.bold()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("{} Deploy failed: {}", "[pyn] ERROR:".red().bold(), e);
+                    std::process::exit(1);
                 }
             }
         }

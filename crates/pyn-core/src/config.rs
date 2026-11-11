@@ -243,6 +243,41 @@ pub fn load_single_project_file<P: AsRef<Path>>(path: P) -> Result<ProjectConfig
     Err(ConfigError::Validation(format!("Could not parse valid project configuration from {:?}", p)))
 }
 
+impl Default for ProjectConfig {
+    fn default() -> Self {
+        ProjectConfig {
+            name: String::new(),
+            cwd: String::new(),
+            cmd: None,
+            port: None,
+            runtime: None,
+            graceful_restart: true,
+            restart_on_crash: true,
+            restart_backoff_seconds: default_backoff(),
+            restart_backoff_factor: default_backoff_factor(),
+            max_restarts: default_max_restarts(),
+            health_check: default_health_check(),
+            health_check_type: HealthCheckType::Tcp,
+            startup_timeout: default_startup_timeout(),
+            drain_timeout: default_drain_timeout(),
+            log_file: None,
+            env: HashMap::new(),
+            env_file: None,
+            pre_start: None,
+            post_start: None,
+            max_log_mb: default_max_log_mb(),
+            log_backups: default_log_backups(),
+            kill_orphans_on_start: true,
+            max_memory_mb: default_max_memory_mb(),
+            warning_threshold: default_warning_threshold(),
+            restart_threshold: default_restart_threshold(),
+            kill_threshold: default_kill_threshold(),
+            image: None,
+            container_port: None,
+        }
+    }
+}
+
 impl ProjectConfig {
     pub fn for_runtime(name: String, cwd: String, port: u16, runtime: &str, cmd: Option<String>) -> Self {
         let (health_type, startup_timeout) = match runtime {
