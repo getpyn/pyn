@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 pyn-core.workspace = true
+pyn-process.workspace = true
 pyn-daemon.workspace = true
 pyn-ipc.workspace = true
 clap.workspace = true

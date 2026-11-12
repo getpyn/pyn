@@ -13,7 +13,9 @@ use pyn_proxy::ProxyManager;
 #[cfg(windows)]
 pub mod windows_service;
 
-pub async fn run_daemon() -> Result<(), anyhow::Error> {
+pub async fn run_daemon_with_shutdown(
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), anyhow::Error> {
     info!("Starting PYN background daemon...");
 
     let config_path = get_default_config_path();
@@ -108,6 +110,69 @@ pub async fn run_daemon() -> Result<(), anyhow::Error> {
         Arc::clone(&supervisor),
     );
 
-    ipc_server.run().await?;
+    tokio::select! {
+        res = ipc_server.run() => {
+            res?;
+        }
+        _ = wait_for_shutdown(shutdown_rx) => {
+            info!("Shutdown signal received — gracefully stopping all managed instances...");
+            supervisor.stop_all().await;
+        }
+    }
+
     Ok(())
+}
+
+pub async fn run_daemon() -> Result<(), anyhow::Error> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    run_daemon_with_shutdown(rx).await
+}
+
+async fn wait_for_shutdown(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+    #[cfg(unix)]
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(s) => Some(s),
+        Err(_) => None,
+    };
+
+    #[cfg(unix)]
+    {
+        tokio::select! {
+            _ = async {
+                loop {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    if shutdown_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {}
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = async {
+                loop {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    if shutdown_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
 }

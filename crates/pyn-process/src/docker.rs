@@ -99,6 +99,61 @@ pub(crate) async fn wait_for_container_exit(container_id: &str) {
     let _ = stream.next().await;
 }
 
+fn extract_first_exposed_port(exposed_ports: Option<&[String]>) -> Option<u16> {
+    exposed_ports?.iter().find_map(|entry| {
+        let port_str = entry.split('/').next().unwrap_or(entry).trim();
+        port_str.parse::<u16>().ok()
+    })
+}
+
+async fn pull_image(docker: &Docker, image: &str) -> Result<(), bollard::errors::Error> {
+    let mut pull_builder = CreateImageOptionsBuilder::new().from_image(image);
+    if !has_explicit_tag_or_digest(image) {
+        pull_builder = pull_builder.tag("latest");
+    }
+    let pull_opts = pull_builder.build();
+    docker
+        .create_image(Some(pull_opts), None, None)
+        .try_collect::<Vec<_>>()
+        .await
+        .map(|_| ())
+}
+
+/// Verifies Docker Engine is running and `image` exists locally (or can be pulled).
+/// Returns the first `ExposedPorts` port if declared in the image manifest.
+pub async fn verify_docker_and_image(image: &str) -> Result<Option<u16>, std::io::Error> {
+    let docker = connect_docker().await?;
+
+    let inspect = match docker.inspect_image(image).await {
+        Ok(info) => info,
+        Err(_) => {
+            if let Err(pull_err) = pull_image(&docker, image).await {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "Docker image '{}' not found locally and could not be pulled: {}",
+                        image, pull_err
+                    ),
+                ));
+            }
+            docker.inspect_image(image).await.map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("Docker image '{}' not found after pull: {}", image, e),
+                )
+            })?
+        }
+    };
+
+    let exposed = extract_first_exposed_port(
+        inspect
+            .config
+            .as_ref()
+            .and_then(|c| c.exposed_ports.as_deref()),
+    );
+    Ok(exposed)
+}
+
 impl RunningContainer {
     pub async fn spawn(
         config: &ProjectConfig,
@@ -130,16 +185,7 @@ impl RunningContainer {
 
         // Attempt to pull latest image; if pull fails (e.g. local-only image or offline),
         // verify whether the image exists in the local Docker cache.
-        let mut pull_builder = CreateImageOptionsBuilder::new().from_image(image);
-        if !has_explicit_tag_or_digest(image) {
-            pull_builder = pull_builder.tag("latest");
-        }
-        let pull_opts = pull_builder.build();
-        if let Err(pull_err) = docker
-            .create_image(Some(pull_opts), None, None)
-            .try_collect::<Vec<_>>()
-            .await
-        {
+        if let Err(pull_err) = pull_image(&docker, image).await {
             debug!(
                 "[{}] Image pull for '{}' failed ({}); checking local Docker image cache",
                 config.name, image, pull_err
@@ -366,5 +412,14 @@ mod tests {
 
         let mem_empty = ContainerMemoryStats::default();
         assert_eq!(memory_mb_from_stats(&mem_empty), None);
+    }
+
+    #[test]
+    fn test_extract_first_exposed_port() {
+        let ports = vec!["8000/tcp".to_string(), "8443/tcp".to_string()];
+        assert_eq!(extract_first_exposed_port(Some(&ports)), Some(8000));
+        assert_eq!(extract_first_exposed_port(None), None);
+        let invalid = vec!["abc/tcp".to_string()];
+        assert_eq!(extract_first_exposed_port(Some(&invalid)), None);
     }
 }

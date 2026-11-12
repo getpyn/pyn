@@ -11,10 +11,12 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
 use pyn_core::{
-    get_default_config_path, get_default_log_dir, get_or_create_auth_token, get_pyn_projects_dir,
-    load_single_project_file, ProjectConfig, PynConfig, RegistryManager,
+    derive_name_from_image, find_free_public_port, get_default_config_path, get_default_log_dir,
+    get_or_create_auth_token, get_pyn_projects_dir, load_single_project_file, ProjectConfig,
+    PynConfig, RegistryManager,
 };
 use pyn_ipc::ipc_call;
+use pyn_process::ProjectInfoDto;
 
 #[derive(Parser)]
 #[command(
@@ -37,18 +39,26 @@ enum Commands {
         project: Option<String>,
     },
 
-    /// Add a project from path (e.g. 'pyn add .') or directly via flags
+    /// Add a project from path (e.g. 'pyn add .'), flags, or Docker image ('pyn add nginx:alpine --docker')
     Add {
-        /// Path to directory containing pyn.yaml (e.g. '.' or 'D:\apps\api')
-        path: Option<PathBuf>,
+        /// Path to directory/YAML file (e.g. '.'), or Docker image name when used with --docker
+        target: Option<String>,
 
-        /// Project name (for flag-based registration without pyn.yaml)
+        /// Register a Docker container image instead of a bare-metal process
+        #[arg(long)]
+        docker: bool,
+
+        /// Project name (defaults to folder name, or image name for --docker)
         #[arg(long)]
         name: Option<String>,
 
-        /// Public port to expose
+        /// Public port to expose (auto-assigned if omitted)
         #[arg(long)]
         port: Option<u16>,
+
+        /// Internal container port (only for --docker; auto-inspected or defaults to --port)
+        #[arg(long)]
+        container_port: Option<u16>,
 
         /// Execution command (e.g. "node app.js" or "python -m http.server {port}")
         #[arg(long)]
@@ -66,7 +76,7 @@ enum Commands {
         #[arg(long)]
         runtime: Option<String>,
 
-        /// Docker container image (for Docker-based stacks)
+        /// Docker container image (alternative to positional target with --docker)
         #[arg(long)]
         image: Option<String>,
     },
@@ -74,26 +84,38 @@ enum Commands {
     /// Unregister a project from the daemon
     #[command(alias = "rm")]
     Remove {
-        /// Project name
-        project: String,
+        /// Project name (leave blank to detect current folder)
+        project: Option<String>,
     },
 
-    /// Start a registered project
+    /// Start one registered project or all projects (--all)
     Start {
-        /// Project name
-        project: String,
+        /// Project name (leave blank to detect current folder)
+        project: Option<String>,
+
+        /// Start all registered projects
+        #[arg(long)]
+        all: bool,
     },
 
-    /// Gracefully stop a running project
+    /// Gracefully stop one running project or all projects (--all)
     Stop {
-        /// Project name
-        project: String,
+        /// Project name (leave blank to detect current folder)
+        project: Option<String>,
+
+        /// Stop all running projects
+        #[arg(long)]
+        all: bool,
     },
 
     /// Zero-downtime hot-swap restart with health-check failure rollback
     Restart {
-        /// Project name
-        project: String,
+        /// Project name (leave blank to detect current folder)
+        project: Option<String>,
+
+        /// Restart all registered projects
+        #[arg(long)]
+        all: bool,
 
         /// Force hard restart without connection draining
         #[arg(short, long)]
@@ -133,26 +155,20 @@ enum Commands {
         force: bool,
     },
 
-    /// Pull a Docker image and do a zero-downtime deploy (CI/CD friendly)
-    Deploy {
-        /// Docker image to deploy (e.g. myuser/api:latest)
-        image: String,
+    /// Show complete configuration and live runtime details for a project
+    Info {
+        /// Project name (leave blank to detect current folder)
+        project: Option<String>,
+    },
 
-        /// Project name to track this deployment under (required)
-        #[arg(long)]
-        name: String,
+    /// View or edit global project configuration
+    Config {
+        /// Project name (leave blank to list/open global config directory)
+        project: Option<String>,
 
-        /// Public port to expose (required on first deploy, remembered after)
-        #[arg(long)]
-        port: Option<u16>,
-
-        /// Port your app listens on inside the container (defaults to same as --port)
-        #[arg(long)]
-        container_port: Option<u16>,
-
-        /// Health check endpoint path (default: "/")
-        #[arg(long)]
-        health_check: Option<String>,
+        /// Open configuration file or directory in default editor
+        #[arg(short, long)]
+        edit: bool,
     },
 
     /// Generate or install shell autocomplete script
@@ -363,9 +379,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Add {
-            path,
+            target,
+            docker,
             name,
             port,
+            container_port,
             cmd,
             cwd,
             health_check,
@@ -374,11 +392,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let (host, ipc_port, token) = ensure_daemon_running().await?;
 
-            // Flag mode: register directly via flags without requiring pyn.yaml
-            if let (Some(proj_name), Some(pub_port)) = (name, port) {
-                let working_dir = cwd
-                    .or_else(|| path.as_ref().map(|p| p.to_string_lossy().to_string()))
-                    .unwrap_or_else(|| ".".to_string());
+            // 1. Explicit Docker image mode (--docker or --image)
+            if docker || image.is_some() {
+                let docker_image = image.or(target).unwrap_or_else(|| {
+                    eprintln!(
+                        "{} Please specify a Docker image, e.g. {}",
+                        "[pyn] ERROR:".red().bold(),
+                        "pyn add myuser/api:latest --docker --port 8080".cyan()
+                    );
+                    std::process::exit(1);
+                });
+
+                println!(
+                    "{} Verifying Docker Engine and image '{}'...",
+                    "●".cyan().bold(),
+                    docker_image.cyan()
+                );
+
+                let inspected_port = match pyn_process::verify_docker_and_image(&docker_image).await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e);
+                        std::process::exit(1);
+                    }
+                };
+
+                let proj_name = name.unwrap_or_else(|| derive_name_from_image(&docker_image));
+                let pub_port = port.unwrap_or_else(|| find_free_public_port(3000));
+                let c_port = container_port.or(inspected_port).unwrap_or(pub_port);
+                let working_dir = cwd.unwrap_or_else(|| ".".to_string());
                 let abs_cwd = fs::canonicalize(&working_dir)
                     .unwrap_or_else(|_| PathBuf::from(&working_dir))
                     .to_string_lossy()
@@ -388,230 +430,227 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     proj_name.clone(),
                     abs_cwd,
                     pub_port,
-                    runtime.as_deref().unwrap_or("app"),
-                    cmd,
+                    runtime.as_deref().unwrap_or("docker"),
+                    None,
                 );
+                proj_cfg.image = Some(docker_image.clone());
+                proj_cfg.container_port = Some(c_port);
                 if let Some(h) = health_check {
                     proj_cfg.health_check = h;
                 }
-                if let Some(img) = image {
-                    proj_cfg.image = Some(img);
-                    proj_cfg.runtime = Some("docker".to_string());
-                }
                 proj_cfg.log_file = Some(get_default_log_dir().join(format!("{}.log", proj_name)));
 
-                // Persist to standalone projects storage
-                let yaml_content = serde_yaml::to_string(&proj_cfg)?;
-                let save_path = get_pyn_projects_dir().join(format!("{}.yaml", proj_name));
-                fs::write(&save_path, yaml_content)?;
-
-                // Register with RegistryManager and live daemon
-                let reg = RegistryManager::new(None);
-                reg.register(&proj_name, &save_path)?;
-
-                let body = serde_json::to_value(&proj_cfg)?;
-                match ipc_call(&host, ipc_port, "POST", "/add_project", token.as_deref(), Some(&body), 10) {
-                    Ok(_) => {
-                        println!(
-                            "{} Added project '{}' on public port :{}\n  To start it: {}",
-                            "✓".green().bold(),
-                            proj_name.bold(),
-                            pub_port,
-                            format!("pyn start {}", proj_name).cyan()
-                        );
-                    }
-                    Err(e) => {
-                        eprintln!("{} Failed to add project: {}", "[pyn] ERROR:".red().bold(), e);
-                        std::process::exit(1);
-                    }
-                }
+                let save_path = save_and_register_project(&proj_cfg, &host, ipc_port, token.as_deref())?;
+                println!(
+                    "{} Added Docker project '{}' ({} → internal :{}, public :{})\n  Saved to: {:?}\n  Status: {}  (run {} to go live)",
+                    "✓".green().bold(),
+                    proj_name.bold(),
+                    docker_image.cyan(),
+                    c_port,
+                    pub_port,
+                    save_path,
+                    "STOPPED".dimmed(),
+                    format!("pyn start {}", proj_name).cyan()
+                );
                 return Ok(());
             }
 
-            // Path mode: register from a directory or specific YAML file path (defaults to current dir ".")
-            let target_path = path.unwrap_or_else(|| PathBuf::from("."));
+            // 2. Bare-metal or explicit YAML path mode (never auto-scans Dockerfile / compose dirs)
+            let target_str = target.as_deref().unwrap_or(".");
+            let target_path = PathBuf::from(target_str);
 
-            // 1. Check if it's a Docker Compose file
-            let is_compose = if target_path.is_file() {
+            if target_path.is_file() {
                 let fname = target_path.file_name().and_then(|f| f.to_str()).unwrap_or("");
-                fname == "docker-compose.yml" || fname == "docker.yaml" || fname == "docker-compose.yaml"
-            } else {
-                target_path.join("docker-compose.yml").exists()
-                    || target_path.join("docker.yaml").exists()
-                    || target_path.join("docker-compose.yaml").exists()
-            };
-
-            if is_compose {
-                let compose_file = if target_path.is_file() {
-                    target_path.clone()
-                } else if target_path.join("docker-compose.yml").exists() {
-                    target_path.join("docker-compose.yml")
-                } else if target_path.join("docker.yaml").exists() {
-                    target_path.join("docker.yaml")
-                } else {
-                    target_path.join("docker-compose.yaml")
-                };
-
-                let log_dir = get_default_log_dir();
-                match pyn_core::parse_docker_compose(&compose_file, &log_dir) {
-                    Ok(services) => {
-                        if services.is_empty() {
-                            eprintln!("{} No services found in {:?}", "[pyn] ERROR:".red().bold(), compose_file);
+                if fname == "docker-compose.yml" || fname == "docker.yaml" || fname == "docker-compose.yaml" {
+                    let log_dir = get_default_log_dir();
+                    match pyn_core::parse_docker_compose(&target_path, &log_dir) {
+                        Ok(services) => {
+                            if services.is_empty() {
+                                eprintln!("{} No services found in {:?}", "[pyn] ERROR:".red().bold(), target_path);
+                                std::process::exit(1);
+                            }
+                            for (s_name, s_cfg) in services {
+                                let save_path = save_and_register_project(&s_cfg, &host, ipc_port, token.as_deref())?;
+                                println!(
+                                    "{} Added Docker service '{}' on public port :{} (saved to {:?})\n  To start it: {}",
+                                    "✓".green().bold(),
+                                    s_name.bold(),
+                                    s_cfg.port.unwrap_or(3000),
+                                    save_path,
+                                    format!("pyn start {}", s_name).cyan()
+                                );
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            eprintln!("{} Failed to parse compose file {:?}: {}", "[pyn] ERROR:".red().bold(), target_path, e);
                             std::process::exit(1);
                         }
-                        let reg = RegistryManager::new(None);
-                        for (s_name, s_cfg) in services {
-                            let _ = reg.register(&s_name, &compose_file);
-                            let body = serde_json::to_value(&s_cfg)?;
-                            let _ = ipc_call(&host, ipc_port, "POST", "/add_project", token.as_deref(), Some(&body), 10);
-                            println!(
-                                "{} Added Docker service '{}' from {:?} on public port :{}\n  To start it: {}",
-                                "✓".green().bold(),
-                                s_name.bold(),
-                                compose_file,
-                                s_cfg.port.unwrap_or(3000),
-                                format!("pyn start {}", s_name).cyan()
-                            );
-                        }
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        eprintln!("{} Failed to parse Docker Compose file {:?}: {}", "[pyn] ERROR:".red().bold(), compose_file, e);
-                        std::process::exit(1);
                     }
                 }
-            }
 
-            // 2. Check if it's an explicit pyn.yaml / pyn.yml
-            let target_file = if target_path.is_file() {
-                Some(target_path.clone())
-            } else if target_path.join("pyn.yaml").exists() {
-                Some(target_path.join("pyn.yaml"))
-            } else if target_path.join("pyn.yml").exists() {
-                Some(target_path.join("pyn.yml"))
-            } else {
-                None
-            };
-
-            if let Some(tf) = target_file {
-                match load_single_project_file(&tf) {
-                    Ok(proj_cfg) => {
-                        let name = proj_cfg.name.clone();
-                        let pub_port = proj_cfg.port.unwrap_or(3000);
-
-                        let reg = RegistryManager::new(None);
-                        reg.register(&name, &tf)?;
-
-                        let body = serde_json::to_value(&proj_cfg)?;
-                        match ipc_call(&host, ipc_port, "POST", "/add_project", token.as_deref(), Some(&body), 10) {
-                            Ok(_) => {
-                                println!(
-                                    "{} Added project '{}' from {:?} on public port :{}\n  To start it: {}",
-                                    "✓".green().bold(),
-                                    name.bold(),
-                                    tf,
-                                    pub_port,
-                                    format!("pyn start {}", name).cyan()
-                                );
-                            }
-                            Err(e) => {
-                                eprintln!("{} Failed to add project: {}", "[pyn] ERROR:".red().bold(), e);
-                                std::process::exit(1);
-                            }
-                        }
-                    }
+                let mut proj_cfg = match load_single_project_file(&target_path) {
+                    Ok(c) => c,
                     Err(e) => {
-                        eprintln!("{} Failed to parse config from {:?}: {}", "[pyn] ERROR:".red().bold(), tf, e);
+                        eprintln!("{} Failed to parse config from {:?}: {}", "[pyn] ERROR:".red().bold(), target_path, e);
                         std::process::exit(1);
                     }
+                };
+                if let Some(n) = name {
+                    proj_cfg.name = n;
                 }
+                if let Some(p) = port {
+                    proj_cfg.port = Some(p);
+                }
+                if let Some(c) = cmd {
+                    proj_cfg.cmd = Some(c);
+                }
+                if let Some(h) = health_check {
+                    proj_cfg.health_check = h;
+                }
+                if let Some(r) = runtime {
+                    proj_cfg.runtime = Some(r);
+                }
+                if proj_cfg.log_file.is_none() {
+                    proj_cfg.log_file = Some(get_default_log_dir().join(format!("{}.log", proj_cfg.name)));
+                }
+
+                let save_path = save_and_register_project(&proj_cfg, &host, ipc_port, token.as_deref())?;
+                println!(
+                    "{} Added project '{}' on public port :{} (saved to {:?})\n  To start it: {}",
+                    "✓".green().bold(),
+                    proj_cfg.name.bold(),
+                    proj_cfg.port.unwrap_or(3000),
+                    save_path,
+                    format!("pyn start {}", proj_cfg.name).cyan()
+                );
                 return Ok(());
             }
 
-            // 3. Auto-detect project runtime in directory (Node.js, Python, Go, Rust, Java, Static, Dockerfile)
-            if target_path.is_dir() {
-                match pyn_core::auto_detect_project_in_dir(&target_path) {
-                    Ok(proj_cfg) => {
-                        let name = proj_cfg.name.clone();
-                        let pub_port = proj_cfg.port.unwrap_or(3000);
-                        let yaml_content = serde_yaml::to_string(&proj_cfg)?;
-                        let save_path = target_path.join("pyn.yaml");
-                        let _ = fs::write(&save_path, yaml_content);
-
-                        let reg = RegistryManager::new(None);
-                        reg.register(&name, &save_path)?;
-
-                        let body = serde_json::to_value(&proj_cfg)?;
-                        match ipc_call(&host, ipc_port, "POST", "/add_project", token.as_deref(), Some(&body), 10) {
-                            Ok(_) => {
-                                println!(
-                                    "{} Auto-detected {} project '{}' and generated {:?}\n  Public port: :{}\n  To start it: {}",
-                                    "✓".green().bold(),
-                                    proj_cfg.runtime.as_deref().unwrap_or("app").cyan(),
-                                    name.bold(),
-                                    save_path,
-                                    pub_port,
-                                    format!("pyn start {}", name).cyan()
-                                );
-                                return Ok(());
-                            }
-                            Err(e) => {
-                                eprintln!("{} Failed to add project: {}", "[pyn] ERROR:".red().bold(), e);
-                                std::process::exit(1);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("{} Could not auto-detect project in {:?}: {}", "[pyn] ERROR:".red().bold(), target_path, e);
-                        std::process::exit(1);
-                    }
-                }
+            if target.is_some() && !target_path.exists() && cmd.is_none() {
+                eprintln!(
+                    "{} Path '{}' does not exist.\n  If you meant a Docker image, run: {}",
+                    "[pyn] ERROR:".red().bold(),
+                    target_str,
+                    format!("pyn add {} --docker", target_str).cyan()
+                );
+                std::process::exit(1);
             }
 
-            eprintln!(
-                "{} Could not add project from {:?}. Provide flags or create pyn.yaml:\n  {}",
-                "[pyn] ERROR:".red().bold(),
-                target_path,
-                "pyn add --name <name> --port <port> --cmd \"<cmd>\"".cyan()
+            let working_dir = cwd.unwrap_or_else(|| target_str.to_string());
+            let dir_path = PathBuf::from(&working_dir);
+            let abs_cwd = fs::canonicalize(&dir_path)
+                .unwrap_or_else(|_| dir_path.clone())
+                .to_string_lossy()
+                .to_string();
+
+            let mut proj_cfg = if cmd.is_some() {
+                let default_name = PathBuf::from(&abs_cwd)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("app")
+                    .to_string();
+                let proj_name = name.unwrap_or(default_name);
+                let pub_port = port.unwrap_or_else(|| find_free_public_port(3000));
+                ProjectConfig::for_runtime(
+                    proj_name,
+                    abs_cwd.clone(),
+                    pub_port,
+                    runtime.as_deref().unwrap_or("app"),
+                    cmd,
+                )
+            } else {
+                let legacy_yaml = if dir_path.join("pyn.yaml").exists() {
+                    Some(dir_path.join("pyn.yaml"))
+                } else if dir_path.join("pyn.yml").exists() {
+                    Some(dir_path.join("pyn.yml"))
+                } else {
+                    None
+                };
+
+                let mut detected = if let Some(tf) = legacy_yaml {
+                    load_single_project_file(&tf)?
+                } else {
+                    match pyn_core::auto_detect_project_in_dir(&dir_path) {
+                        Ok(cfg) => cfg,
+                        Err(e) => {
+                            eprintln!(
+                                "{} Could not auto-detect project in {:?}: {}\n  Try passing explicit command: {}",
+                                "[pyn] ERROR:".red().bold(),
+                                dir_path,
+                                e,
+                                "pyn add --port 8000 --cmd \"<your command>\"".cyan()
+                            );
+                            std::process::exit(1);
+                        }
+                    }
+                };
+
+                if let Some(n) = name {
+                    detected.name = n;
+                }
+                if let Some(p) = port {
+                    detected.port = Some(p);
+                }
+                if let Some(r) = runtime {
+                    detected.runtime = Some(r);
+                }
+                detected
+            };
+
+            if let Some(h) = health_check {
+                proj_cfg.health_check = h;
+            }
+            if proj_cfg.log_file.is_none() {
+                proj_cfg.log_file = Some(get_default_log_dir().join(format!("{}.log", proj_cfg.name)));
+            }
+
+            let pub_port = proj_cfg.port.unwrap_or(3000);
+            let save_path = save_and_register_project(&proj_cfg, &host, ipc_port, token.as_deref())?;
+            println!(
+                "{} Added {} project '{}' on public port :{}\n  Saved to: {:?}\n  Status: {}  (run {} to go live)",
+                "✓".green().bold(),
+                proj_cfg.runtime.as_deref().unwrap_or("app").cyan(),
+                proj_cfg.name.bold(),
+                pub_port,
+                save_path,
+                "STOPPED".dimmed(),
+                format!("pyn start {}", proj_cfg.name).cyan()
             );
-            std::process::exit(1);
         }
         Commands::Remove { project } => {
             let (host, port, token) = ensure_daemon_running().await?;
 
-            // 1. Resolve project name: if user passed '.' or a folder path, find its pyn.yaml and extract name
-            let target_name = if project == "." || Path::new(&project).exists() {
-                let p = Path::new(&project);
-                let yaml_candidate = if p.is_file() {
-                    Some(p.to_path_buf())
-                } else if p.join("pyn.yaml").exists() {
-                    Some(p.join("pyn.yaml"))
-                } else if p.join("pyn.yml").exists() {
-                    Some(p.join("pyn.yml"))
-                } else {
-                    None
-                };
-                if let Some(y) = yaml_candidate {
-                    pyn_core::load_single_project_file(&y)
-                        .map(|c| c.name)
-                        .unwrap_or_else(|_| project.clone())
-                } else {
-                    project.clone()
+            let target_name = match project {
+                Some(p) if p == "." || Path::new(&p).exists() => {
+                    let path = Path::new(&p);
+                    let yaml_candidate = if path.is_file() {
+                        Some(path.to_path_buf())
+                    } else if path.join("pyn.yaml").exists() {
+                        Some(path.join("pyn.yaml"))
+                    } else if path.join("pyn.yml").exists() {
+                        Some(path.join("pyn.yml"))
+                    } else {
+                        None
+                    };
+                    if let Some(y) = yaml_candidate {
+                        load_single_project_file(&y)
+                            .map(|c| c.name)
+                            .unwrap_or_else(|_| resolve_project_name(None, "remove"))
+                    } else {
+                        resolve_project_name(None, "remove")
+                    }
                 }
-            } else {
-                project.clone()
+                other => resolve_project_name(other, "remove"),
             };
 
-            // 2. Notify daemon to stop and remove
             let body = json!({ "project": target_name });
             match ipc_call(&host, port, "POST", "/unlink", token.as_deref(), Some(&body), 15) {
                 Ok(_) => {
-                    // Unregister from local registry
                     let reg = RegistryManager::new(None);
                     let _ = reg.unregister(&target_name);
 
-                    // Clean up standalone saved yaml if any
-                    let standalone_yaml = pyn_core::get_pyn_projects_dir().join(format!("{}.yaml", target_name));
+                    let standalone_yaml = get_pyn_projects_dir().join(format!("{}.yaml", target_name));
                     let _ = fs::remove_file(standalone_yaml);
 
                     println!("{} Removed project '{}'", "✓".green().bold(), target_name.bold());
@@ -622,53 +661,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Start { project } => {
+        Commands::Start { project, all } => {
             let (host, port, token) = ensure_daemon_running().await?;
-            start_by_name(&project, &host, port, token.as_deref()).await?;
-        }
-        Commands::Stop { project } => {
-            let (host, port, token) = ensure_daemon_running().await?;
-            println!("{}", format!("{} Stopping project '{}'...", "●".red().bold(), project).yellow());
-
-            match ipc_call(&host, port, "POST", "/stop", token.as_deref(), Some(&json!({"project": project})), 30) {
-                Ok(_) => println!("{} Stopped project '{}'", "✓".green().bold(), project),
-                Err(e) => {
-                    eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e);
-                    std::process::exit(1);
+            if all {
+                let names = fetch_all_project_names(&host, port, token.as_deref());
+                if names.is_empty() {
+                    println!("No registered projects to start.");
+                    return Ok(());
                 }
-            }
-        }
-        Commands::Restart { project, force, image } => {
-            let (host, port, token) = ensure_daemon_running().await?;
-            let msg = if force {
-                format!("{} Force restarting project '{}'...", "●".red().bold(), project)
+                for name in names {
+                    start_by_name(&name, &host, port, token.as_deref()).await?;
+                }
             } else {
-                format!("{} Hot-swapping project '{}' (zero-downtime)...", "●".red().bold(), project)
-            };
-            println!("{}", msg.cyan().bold());
-
-            let mut body_map = serde_json::Map::new();
-            body_map.insert("project".to_string(), json!(project));
-            body_map.insert("force".to_string(), json!(force));
-            if let Some(img) = image {
-                body_map.insert("image".to_string(), json!(img));
+                let target = resolve_project_name(project, "start");
+                start_by_name(&target, &host, port, token.as_deref()).await?;
             }
-            let body = serde_json::Value::Object(body_map);
-
-            match ipc_call(
-                &host,
-                port,
-                "POST",
-                "/restart",
-                token.as_deref(),
-                Some(&body),
-                60,
-            ) {
-                Ok(_) => println!("{} Project '{}' restarted successfully", "✓".green().bold(), project.bold()),
-                Err(e) => {
-                    eprintln!("{} {}", "[pyn] DEPLOYMENT FAILED:".red().bold(), e);
-                    std::process::exit(1);
+        }
+        Commands::Stop { project, all } => {
+            let (host, port, token) = ensure_daemon_running().await?;
+            if all {
+                let names = fetch_all_project_names(&host, port, token.as_deref());
+                if names.is_empty() {
+                    println!("No registered projects to stop.");
+                    return Ok(());
                 }
+                for name in names {
+                    stop_by_name(&name, &host, port, token.as_deref());
+                }
+            } else {
+                let target = resolve_project_name(project, "stop");
+                stop_by_name(&target, &host, port, token.as_deref());
+            }
+        }
+        Commands::Restart { project, all, force, image } => {
+            let (host, port, token) = ensure_daemon_running().await?;
+            if all {
+                let names = fetch_all_project_names(&host, port, token.as_deref());
+                if names.is_empty() {
+                    println!("No registered projects to restart.");
+                    return Ok(());
+                }
+                for name in names {
+                    restart_by_name(&name, force, image.as_deref(), &host, port, token.as_deref());
+                }
+            } else {
+                let target = resolve_project_name(project, "restart");
+                restart_by_name(&target, force, image.as_deref(), &host, port, token.as_deref());
             }
         }
         Commands::Completion { shell, install } => {
@@ -720,36 +758,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Deploy { image, name, port, container_port, health_check } => {
-            let (host, ipc_port, token) = ensure_daemon_running().await?;
-
-            let pub_port = port.unwrap_or(3000);
-            let health = health_check.unwrap_or_else(|| "/".to_string());
-
-            let body = json!({
-                "image": image,
-                "project": name,
-                "port": pub_port,
-                "container_port": container_port,
-                "health_check": health,
-            });
-
-            println!(
-                "{} Deploying '{}' → {} (port :{}) ...",
-                "[pyn]".green().bold(), name.bold(), image.cyan(), pub_port
-            );
-
-            // Deploy can take a while: pull + health check. Use a generous timeout.
-            match ipc_call(&host, ipc_port, "POST", "/deploy", token.as_deref(), Some(&body), 180) {
-                Ok(_) => {
-                    println!(
-                        "{} '{}' deployed successfully — zero downtime",
-                        "✓".green().bold(), name.bold()
-                    );
+        Commands::Info { project } => {
+            let (host, port, token) = ensure_daemon_running().await?;
+            let target = resolve_project_name(project, "info");
+            match ipc_call(&host, port, "POST", "/info", token.as_deref(), Some(&json!({"project": target})), 10) {
+                Ok(val) => {
+                    match serde_json::from_value::<ProjectInfoDto>(val) {
+                        Ok(info) => print_project_info(&info),
+                        Err(e) => {
+                            eprintln!("{} Failed to parse project info: {}", "[pyn] ERROR:".red().bold(), e);
+                            std::process::exit(1);
+                        }
+                    }
                 }
                 Err(e) => {
-                    eprintln!("{} Deploy failed: {}", "[pyn] ERROR:".red().bold(), e);
+                    eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e);
                     std::process::exit(1);
+                }
+            }
+        }
+        Commands::Config { project, edit } => {
+            let projects_dir = get_pyn_projects_dir();
+            let reg = RegistryManager::new(None);
+            let list = reg.list();
+
+            if let Some(proj_name) = project {
+                let target_file = list
+                    .get(&proj_name)
+                    .cloned()
+                    .unwrap_or_else(|| projects_dir.join(format!("{}.yaml", proj_name)));
+
+                if !target_file.exists() {
+                    eprintln!(
+                        "{} Configuration file for '{}' not found at {:?}",
+                        "[pyn] ERROR:".red().bold(),
+                        proj_name,
+                        target_file
+                    );
+                    std::process::exit(1);
+                }
+
+                if edit {
+                    open_path_in_editor(&target_file)?;
+                    println!(
+                        "{} Opened {:?}\n  Note: run {} after editing to apply changes.",
+                        "✓".green().bold(),
+                        target_file,
+                        format!("pyn restart {}", proj_name).cyan()
+                    );
+                } else {
+                    println!(
+                        "{} Config path: {}\n",
+                        "●".cyan().bold(),
+                        target_file.display().to_string().cyan()
+                    );
+                    let content = fs::read_to_string(&target_file)?;
+                    println!("{}", content);
+                }
+            } else if edit {
+                fs::create_dir_all(&projects_dir)?;
+                open_path_in_editor(&projects_dir)?;
+                println!("{} Opened global config folder {:?}", "✓".green().bold(), projects_dir);
+            } else {
+                println!(
+                    "\n{} Global config folder: {}\n",
+                    "●".cyan().bold(),
+                    projects_dir.display().to_string().cyan()
+                );
+                if list.is_empty() {
+                    println!("  No registered projects yet. Run '{}' to add one.\n", "pyn add .".cyan());
+                } else {
+                    let mut names: Vec<_> = list.keys().collect();
+                    names.sort();
+                    for name in names {
+                        if let Some(p) = list.get(name) {
+                            println!("  {:<20} {}", name.bold(), p.display().to_string().dimmed());
+                        }
+                    }
+                    println!("\n  Inspect a config: {}", "pyn config <name>".cyan());
+                    println!("  Edit a config:    {}\n", "pyn config <name> --edit".cyan());
                 }
             }
         }
@@ -888,7 +975,7 @@ r#"Register-ArgumentCompleter -Native -CommandName pyn -ScriptBlock {{
     $subcommand = $commandElements[1].Extent.Text
 
     # 2. Dynamic Project name completion for project commands
-    if ($subcommand -in @('start', 'stop', 'restart', 'logs', 'log', 'remove', 'rm', 'list')) {{
+    if ($subcommand -in @('start', 'stop', 'restart', 'logs', 'log', 'remove', 'rm', 'list', 'info', 'config')) {{
         $regPath = "C:\pyn\data\registered.json"
         if (-not (Test-Path $regPath)) {{
             $regPath = "$env:LOCALAPPDATA\pyn\data\registered.json"
@@ -936,7 +1023,7 @@ end
 complete -c pyn -e
 complete -c pyn -f
 complete -c pyn -n "__fish_use_subcommand" -a "{subcommands}" -d "PYN Command"
-complete -c pyn -n "__fish_seen_subcommand_from start stop restart logs log remove rm list" -a "(__pyn_projects)" -d "Project"
+complete -c pyn -n "__fish_seen_subcommand_from start stop restart logs log remove rm list info config" -a "(__pyn_projects)" -d "Project"
 complete -c pyn -n "__fish_seen_subcommand_from restart" -s f -l force -d "Force restart without connection draining"
 complete -c pyn -n "__fish_seen_subcommand_from logs log" -s n -l lines -d "Number of lines"
 complete -c pyn -n "__fish_seen_subcommand_from logs log" -s f -l follow -d "Follow live log stream"
@@ -959,7 +1046,7 @@ r#"_pyn_completions() {{
     fi
 
     case "$subcmd" in
-        start|stop|restart|logs|log|remove|rm|list)
+        start|stop|restart|logs|log|remove|rm|list|info|config)
             local reg_files=("C:/pyn/data/registered.json" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json")
             local projects=""
             for f in "${{reg_files[@]}}"; do
@@ -985,6 +1072,62 @@ complete -F _pyn_completions pyn
     }
 }
 
+fn save_and_register_project(
+    proj_cfg: &ProjectConfig,
+    host: &str,
+    ipc_port: u16,
+    token: Option<&str>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let projects_dir = get_pyn_projects_dir();
+    fs::create_dir_all(&projects_dir)?;
+    let save_path = projects_dir.join(format!("{}.yaml", proj_cfg.name));
+    let yaml_content = serde_yaml::to_string(proj_cfg)?;
+    fs::write(&save_path, yaml_content)?;
+
+    let reg = RegistryManager::new(None);
+    reg.register(&proj_cfg.name, &save_path)?;
+
+    let body = serde_json::to_value(proj_cfg)?;
+    if let Err(e) = ipc_call(host, ipc_port, "POST", "/add_project", token, Some(&body), 10) {
+        eprintln!("{} Failed to add project '{}': {}", "[pyn] ERROR:".red().bold(), proj_cfg.name, e);
+        std::process::exit(1);
+    }
+    Ok(save_path)
+}
+
+fn resolve_project_name(project: Option<String>, cmd_hint: &str) -> String {
+    project.or_else(detect_current_project_name).unwrap_or_else(|| {
+        eprintln!(
+            "{} Please specify a project name, e.g. 'pyn {} my-app'",
+            "[pyn] ERROR:".red().bold(),
+            cmd_hint
+        );
+        std::process::exit(1);
+    })
+}
+
+fn fetch_all_project_names(host: &str, port: u16, token: Option<&str>) -> Vec<String> {
+    match ipc_call(host, port, "GET", "/status", token, None, 5) {
+        Ok(res) => {
+            let mut names: Vec<String> = res
+                .get("projects")
+                .and_then(|p| p.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p["name"].as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        }
+        Err(e) => {
+            eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e);
+            std::process::exit(1);
+        }
+    }
+}
+
 async fn start_by_name(name: &str, host: &str, port: u16, token: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", format!("{} Starting project '{}'...", "●".red().bold(), name).cyan());
     match ipc_call(host, port, "POST", "/start", token, Some(&json!({"project": name})), 45) {
@@ -999,8 +1142,236 @@ async fn start_by_name(name: &str, host: &str, port: u16, token: Option<&str>) -
     }
 }
 
+fn stop_by_name(name: &str, host: &str, port: u16, token: Option<&str>) {
+    println!("{}", format!("{} Stopping project '{}'...", "●".red().bold(), name).yellow());
+    match ipc_call(host, port, "POST", "/stop", token, Some(&json!({"project": name})), 30) {
+        Ok(_) => println!("{} Stopped project '{}'", "✓".green().bold(), name),
+        Err(e) => {
+            eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn restart_by_name(
+    name: &str,
+    force: bool,
+    image: Option<&str>,
+    host: &str,
+    port: u16,
+    token: Option<&str>,
+) {
+    let msg = if force {
+        format!("{} Force restarting project '{}'...", "●".red().bold(), name)
+    } else {
+        format!("{} Hot-swapping project '{}' (zero-downtime)...", "●".red().bold(), name)
+    };
+    println!("{}", msg.cyan().bold());
+
+    let mut body_map = serde_json::Map::new();
+    body_map.insert("project".to_string(), json!(name));
+    body_map.insert("force".to_string(), json!(force));
+    if let Some(img) = image {
+        body_map.insert("image".to_string(), json!(img));
+    }
+    let body = serde_json::Value::Object(body_map);
+
+    match ipc_call(host, port, "POST", "/restart", token, Some(&body), 60) {
+        Ok(_) => println!("{} Project '{}' restarted successfully", "✓".green().bold(), name.bold()),
+        Err(e) => {
+            eprintln!("{} {}", "[pyn] DEPLOYMENT FAILED:".red().bold(), e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("PASSWORD")
+        || upper.contains("PASS")
+        || upper.contains("KEY")
+        || upper.contains("AUTH")
+}
+
+fn mask_env_value(key: &str, val: &str) -> String {
+    if is_sensitive_env_key(key) {
+        "********".to_string()
+    } else {
+        val.to_string()
+    }
+}
+
+fn print_project_info(info: &ProjectInfoDto) {
+    let status_colored = if info.status == "RUNNING" {
+        info.status.green().bold()
+    } else {
+        info.status.dimmed()
+    };
+
+    println!(
+        "\n{} Project Info: {}  [{}]",
+        "●".red().bold(),
+        info.name.bold(),
+        status_colored
+    );
+    println!("{}", "─".repeat(72).dimmed());
+
+    println!("  {:<22} {}", "Runtime:", info.runtime.cyan());
+    println!(
+        "  {:<22} {}",
+        "Config File:",
+        info.config_path.as_deref().unwrap_or("—").dimmed()
+    );
+    println!("  {:<22} {}", "Working Directory:", info.config.cwd);
+    println!(
+        "  {:<22} {}",
+        "Command:",
+        info.config.cmd.as_deref().unwrap_or("—")
+    );
+    if let Some(ref img) = info.config.image {
+        println!("  {:<22} {}", "Docker Image:", img.cyan());
+    }
+    println!(
+        "  {:<22} {}",
+        "Public Port:",
+        info.config.port.map(|p| format!(":{}", p)).unwrap_or_else(|| "—".to_string()).cyan()
+    );
+    println!(
+        "  {:<22} {}",
+        "Internal Port:",
+        info.internal_port.map(|p| format!(":{}", p)).unwrap_or_else(|| "—".to_string()).blue()
+    );
+    if let Some(cp) = info.config.container_port {
+        println!("  {:<22} :{}", "Container Port:", cp);
+    }
+    if let Some(pid) = info.pid {
+        println!("  {:<22} {}", "PID:", pid);
+    }
+    if let Some(ref cid) = info.container_id {
+        println!("  {:<22} {}", "Container ID:", cid);
+    }
+    println!(
+        "  {:<22} {}",
+        "Uptime:",
+        info.uptime_secs.map(|s| format!("{}s", s)).unwrap_or_else(|| "—".to_string())
+    );
+    println!(
+        "  {:<22} {}",
+        "Memory Usage:",
+        info.memory_mb.map(|m| format!("{:.1} MB", m)).unwrap_or_else(|| "—".to_string())
+    );
+    println!("  {:<22} {}", "Restart Count:", info.restart_count);
+    println!(
+        "  {:<22} {:?} {} ({}, latency: {})",
+        "Health Check:",
+        info.config.health_check_type,
+        info.config.health_check,
+        info.health_status,
+        info.health_latency_ms.map(|l| format!("{:.1}ms", l)).unwrap_or_else(|| "—".to_string())
+    );
+    println!(
+        "  {:<22} graceful={}, crash_restart={}, max_restarts={:?}, startup={}s, drain={}s",
+        "Lifecycle:",
+        info.config.graceful_restart,
+        info.config.restart_on_crash,
+        info.config.max_restarts,
+        info.config.startup_timeout,
+        info.config.drain_timeout
+    );
+    println!(
+        "  {:<22} max={:?} MB (warn={:.0}%, restart={:.0}%, kill={:.0}%)",
+        "Memory Limits:",
+        info.config.max_memory_mb,
+        info.config.warning_threshold * 100.0,
+        info.config.restart_threshold * 100.0,
+        info.config.kill_threshold * 100.0
+    );
+    if let Some(ref pre) = info.config.pre_start {
+        println!("  {:<22} {}", "Pre-Start Hook:", pre);
+    }
+    if let Some(ref post) = info.config.post_start {
+        println!("  {:<22} {}", "Post-Start Hook:", post);
+    }
+    println!(
+        "  {:<22} {} (max={}MB, backups={})",
+        "Log File:",
+        info.config.log_file.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "—".to_string()),
+        info.config.max_log_mb,
+        info.config.log_backups
+    );
+    if let Some(ref ef) = info.config.env_file {
+        println!("  {:<22} {}", "Env File:", ef.display());
+    }
+    if info.config.env.is_empty() {
+        println!("  {:<22} (none)", "Environment:");
+    } else {
+        println!("  Environment:");
+        let mut keys: Vec<_> = info.config.env.keys().collect();
+        keys.sort();
+        for k in keys {
+            let masked = mask_env_value(k, &info.config.env[k]);
+            println!("    {} = {}", k.cyan(), masked);
+        }
+    }
+    println!();
+}
+
+fn open_path_in_editor(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(editor) = env::var("VISUAL").or_else(|_| env::var("EDITOR")) {
+        if !editor.trim().is_empty() {
+            let mut parts = editor.split_whitespace();
+            if let Some(bin) = parts.next() {
+                let mut cmd = StdCommand::new(bin);
+                for arg in parts {
+                    cmd.arg(arg);
+                }
+                cmd.arg(path);
+                cmd.status()?;
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if path.is_dir() {
+            StdCommand::new("explorer").arg(path).spawn()?;
+        } else {
+            StdCommand::new("notepad").arg(path).spawn()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let fallback = if path.is_dir() {
+            #[cfg(target_os = "macos")]
+            { "open" }
+            #[cfg(not(target_os = "macos"))]
+            { "xdg-open" }
+        } else {
+            "vi"
+        };
+        StdCommand::new(fallback).arg(path).status()?;
+        Ok(())
+    }
+}
+
 fn detect_current_project_name() -> Option<String> {
     if let Ok(cwd) = env::current_dir() {
+        let canon_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        let reg = RegistryManager::new(None);
+        for (name, path) in reg.list() {
+            if let Ok(cfg) = load_single_project_file(&path) {
+                let cfg_cwd = fs::canonicalize(&cfg.cwd).unwrap_or_else(|_| PathBuf::from(&cfg.cwd));
+                if cfg_cwd == canon_cwd {
+                    return Some(name);
+                }
+            }
+        }
+
         let pyn_yaml = cwd.join("pyn.yaml");
         if pyn_yaml.exists() {
             if let Ok(cfg) = load_single_project_file(&pyn_yaml) {
@@ -1047,4 +1418,34 @@ async fn ensure_daemon_running() -> Result<(String, u16, Option<String>), Box<dy
     }
 
     Ok((cfg.ipc_host, cfg.ipc_port, token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mask_env_value_masks_sensitive_keys() {
+        assert_eq!(mask_env_value("JWT_SECRET", "mysecret"), "********");
+        assert_eq!(mask_env_value("API_TOKEN", "tok123"), "********");
+        assert_eq!(mask_env_value("DB_PASSWORD", "pw"), "********");
+        assert_eq!(mask_env_value("SMTP_PASS", "pw"), "********");
+        assert_eq!(mask_env_value("AWS_ACCESS_KEY", "ak"), "********");
+        assert_eq!(mask_env_value("OAUTH_HEADER", "hdr"), "********");
+        assert_eq!(mask_env_value("PORT", "8000"), "8000");
+        assert_eq!(mask_env_value("NODE_ENV", "production"), "production");
+    }
+
+    #[test]
+    fn test_cli_parses_unified_commands() {
+        assert!(Cli::try_parse_from(["pyn", "add", "--port", "8000"]).is_ok());
+        assert!(Cli::try_parse_from(["pyn", "add", "nginx:alpine", "--docker", "--port", "8080"]).is_ok());
+        assert!(Cli::try_parse_from(["pyn", "start", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["pyn", "stop", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["pyn", "restart", "--all"]).is_ok());
+        assert!(Cli::try_parse_from(["pyn", "info"]).is_ok());
+        assert!(Cli::try_parse_from(["pyn", "info", "my-api"]).is_ok());
+        assert!(Cli::try_parse_from(["pyn", "config", "--edit"]).is_ok());
+        assert!(Cli::try_parse_from(["pyn", "deploy", "nginx"]).is_err());
+    }
 }

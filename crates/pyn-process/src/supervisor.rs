@@ -428,6 +428,79 @@ impl Supervisor {
         list
     }
 
+    /// Gracefully stop all active instances without changing persisted TargetState
+    /// so apps marked TargetState::Running automatically recover when the daemon restarts.
+    pub async fn stop_all(&self) {
+        let mut to_terminate = Vec::new();
+        {
+            let mut projects = self.projects.lock().await;
+            for (name, proj) in projects.iter_mut() {
+                self.proxy_manager.swap_target(name, None).await;
+                if let Some(inst) = proj.instance.take() {
+                    to_terminate.push((name.clone(), inst, proj.config.drain_timeout));
+                }
+                if let Some(port) = proj.internal_port.take() {
+                    self.port_allocator.release(port);
+                }
+                proj.last_health_status = Some("Offline".to_string());
+                proj.last_health_latency_ms = None;
+            }
+        }
+
+        for (name, mut inst, drain) in to_terminate {
+            match &mut inst {
+                ProjectInstance::Process(p) => p.terminate(drain).await,
+                ProjectInstance::Container(c) => c.terminate(drain).await,
+            }
+            self.state_manager.update_runtime_info(&name, None, None, None).await;
+            info!("Project '{}' stopped during daemon shutdown", name);
+        }
+    }
+
+    pub async fn get_project_info(&self, name: &str) -> Option<ProjectInfoDto> {
+        let projects = self.projects.lock().await;
+        let proj = projects.get(name)?;
+        let is_running = proj.instance.is_some();
+        let status = if is_running { "RUNNING".to_string() } else { "STOPPED".to_string() };
+        let uptime_secs = proj.started_at.map(|t| t.elapsed().as_secs());
+
+        let (pid, container_id) = match &proj.instance {
+            Some(ProjectInstance::Process(p)) => (Some(p.pid), None),
+            Some(ProjectInstance::Container(c)) => (None, Some(c.container_id.clone())),
+            None => (None, None),
+        };
+
+        let runtime = proj.config.runtime.clone().unwrap_or_else(|| {
+            if proj.config.image.is_some() {
+                "docker".to_string()
+            } else {
+                "native".to_string()
+            }
+        });
+
+        let health_status = if is_running {
+            proj.last_health_status.clone().unwrap_or_else(|| "200 OK".to_string())
+        } else {
+            "Offline".to_string()
+        };
+
+        Some(ProjectInfoDto {
+            name: name.to_string(),
+            runtime,
+            status,
+            pid,
+            container_id,
+            internal_port: proj.internal_port,
+            uptime_secs,
+            memory_mb: proj.last_memory_mb,
+            restart_count: proj.restart_count,
+            health_status,
+            health_latency_ms: proj.last_health_latency_ms,
+            config: proj.config.clone(),
+            config_path: None,
+        })
+    }
+
     fn spawn_crash_watcher(
         supervisor: Arc<Self>,
         name: String,
@@ -682,4 +755,21 @@ pub struct ProjectStatusDto {
     pub health_endpoint: String,
     pub health_status: String,
     pub health_latency_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProjectInfoDto {
+    pub name: String,
+    pub runtime: String,
+    pub status: String,
+    pub pid: Option<u32>,
+    pub container_id: Option<String>,
+    pub internal_port: Option<u16>,
+    pub uptime_secs: Option<u64>,
+    pub memory_mb: Option<f64>,
+    pub restart_count: u32,
+    pub health_status: String,
+    pub health_latency_ms: Option<f64>,
+    pub config: ProjectConfig,
+    pub config_path: Option<String>,
 }

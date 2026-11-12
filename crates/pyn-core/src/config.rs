@@ -342,15 +342,7 @@ pub fn auto_detect_project_in_dir(dir: &Path) -> Result<ProjectConfig, ConfigErr
     let free_port = find_free_public_port(3000);
     let cwd_str = canonical.to_string_lossy().to_string();
 
-    // 2. Dockerfile
-    if canonical.join("Dockerfile").exists() {
-        let mut cfg = ProjectConfig::for_runtime(folder_name.clone(), cwd_str, free_port, "docker", None);
-        cfg.image = Some(format!("{}:latest", folder_name));
-        cfg.container_port = Some(free_port);
-        return Ok(cfg);
-    }
-
-    // 3. Node.js
+    // 2. Node.js
     let pkg_json = canonical.join("package.json");
     if pkg_json.exists() {
         return Ok(ProjectConfig::for_runtime(
@@ -418,6 +410,19 @@ pub fn auto_detect_project_in_dir(dir: &Path) -> Result<ProjectConfig, ConfigErr
         "No supported project runtime or pyn.yaml detected in {:?}",
         canonical
     )))
+}
+
+/// Derives a clean project name from a Docker image reference.
+/// e.g. `myuser/api:v2` -> `api`, `localhost:5000/sms-plugin:latest` -> `sms-plugin`.
+pub fn derive_name_from_image(image: &str) -> String {
+    let without_digest = image.split('@').next().unwrap_or(image);
+    let last_segment = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    let repo_name = last_segment.split(':').next().unwrap_or(last_segment).trim();
+    if repo_name.is_empty() {
+        "app".to_string()
+    } else {
+        repo_name.to_string()
+    }
 }
 
 /// Finds the next free TCP port starting at `start_port` (e.g. 3000, 3001, etc.)
@@ -546,6 +551,28 @@ max_memory_mb: 1024.0
         assert_eq!(env_vars.get("PORT").map(|s| s.as_str()), Some("4000"));
         assert_eq!(env_vars.get("APP_NAME").map(|s| s.as_str()), Some("my-test-app"));
         assert_eq!(env_vars.get("DEBUG").map(|s| s.as_str()), Some("true"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_derive_name_from_image() {
+        assert_eq!(derive_name_from_image("myuser/api:v2"), "api");
+        assert_eq!(derive_name_from_image("localhost:5000/org/sms-plugin:latest"), "sms-plugin");
+        assert_eq!(derive_name_from_image("project_backend"), "project_backend");
+        assert_eq!(derive_name_from_image("nginx@sha256:abcdef"), "nginx");
+    }
+
+    #[test]
+    fn test_auto_detect_ignores_dockerfile_for_bare_metal() {
+        let temp_dir = std::env::temp_dir().join(format!("pyn_detect_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&temp_dir);
+        fs::write(temp_dir.join("Dockerfile"), "FROM python:3.12\nEXPOSE 8000\n").unwrap();
+        fs::write(temp_dir.join("manage.py"), "# django").unwrap();
+
+        let cfg = auto_detect_project_in_dir(&temp_dir).unwrap();
+        assert_eq!(cfg.runtime.as_deref(), Some("python"));
+        assert!(cfg.image.is_none());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

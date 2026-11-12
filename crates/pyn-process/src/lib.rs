@@ -8,6 +8,6 @@ pub mod windows_job;
 #[cfg(unix)]
 pub mod unix_subreaper;
 
-pub use docker::RunningContainer;
+pub use docker::{verify_docker_and_image, RunningContainer};
 pub use runner::RunningProcess;
-pub use supervisor::{ProjectInstance, ProjectStatusDto, Supervisor};
+pub use supervisor::{ProjectInfoDto, ProjectInstance, ProjectStatusDto, Supervisor};
