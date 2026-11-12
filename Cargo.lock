@@ -2875,6 +2875,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "bollard",
+ "futures-util",
  "nix 0.29.0",
  "pyn-core",
  "pyn-proxy",

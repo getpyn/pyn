@@ -247,6 +247,9 @@ impl Supervisor {
             if let Some(old_port) = proj.internal_port.replace(candidate_port) {
                 self.port_allocator.release(old_port);
             }
+            if let Some(img) = image_override {
+                proj.config.image = Some(img.to_string());
+            }
             proj.started_at = Some(Instant::now());
             proj.restart_count += 1;
             proj.last_health_latency_ms = latency_ms;
@@ -433,10 +436,7 @@ impl Supervisor {
     ) {
         tokio::spawn(async move {
             if let Some(cid) = container_id {
-                let _ = tokio::process::Command::new("docker")
-                    .args(["wait", &cid])
-                    .output()
-                    .await;
+                crate::docker::wait_for_container_exit(&cid).await;
             } else if let Some(p) = pid {
                 use sysinfo::{Pid, System};
                 let mut sys = System::new();
@@ -563,37 +563,17 @@ impl Supervisor {
                 }
 
                 for (name, cid, limit, warn_th, restart_th, kill_th) in container_targets {
-                    let out = tokio::process::Command::new("docker")
-                        .args(["stats", "--no-stream", "--format", "{{.MemUsage}}", &cid])
-                        .output()
-                        .await;
-                    if let Ok(output) = out {
-                        let txt = String::from_utf8_lossy(&output.stdout);
-                        if let Some((used, _)) = txt.split_once('/') {
-                            let trimmed = used.trim();
-                            let mem_mb = if let Some(s) = trimmed.strip_suffix("MiB").or_else(|| trimmed.strip_suffix("MB")) {
-                                s.trim().parse::<f64>().ok()
-                            } else if let Some(s) = trimmed.strip_suffix("GiB").or_else(|| trimmed.strip_suffix("GB")) {
-                                s.trim().parse::<f64>().map(|g| g * 1024.0).ok()
-                            } else if let Some(s) = trimmed.strip_suffix("KiB").or_else(|| trimmed.strip_suffix("KB")) {
-                                s.trim().parse::<f64>().map(|k| k / 1024.0).ok()
-                            } else {
-                                None
-                            };
-
-                            if let Some(mb) = mem_mb {
-                                mem_updates.push((name.clone(), mb));
-                                if limit > 0.0 {
-                                    if mb >= limit * kill_th {
-                                        error!("[{}] Container hard memory limit exceeded: {:.1} MB >= {:.1} MB. Terminating.", name, mb, limit);
-                                        to_kill.push(name);
-                                    } else if mb >= limit * restart_th {
-                                        warn!("[{}] Container memory threshold reached: {:.1} MB. Hot-swapping container.", name, mb);
-                                        to_restart.push(name);
-                                    } else if mb >= limit * warn_th {
-                                        warn!("[{}] Container high memory warning: {:.1} MB / {:.1} MB", name, mb, limit);
-                                    }
-                                }
+                    if let Some(mb) = crate::docker::get_container_memory_mb(&cid).await {
+                        mem_updates.push((name.clone(), mb));
+                        if limit > 0.0 {
+                            if mb >= limit * kill_th {
+                                error!("[{}] Container hard memory limit exceeded: {:.1} MB >= {:.1} MB. Terminating.", name, mb, limit);
+                                to_kill.push(name);
+                            } else if mb >= limit * restart_th {
+                                warn!("[{}] Container memory threshold reached: {:.1} MB. Hot-swapping container.", name, mb);
+                                to_restart.push(name);
+                            } else if mb >= limit * warn_th {
+                                warn!("[{}] Container high memory warning: {:.1} MB / {:.1} MB", name, mb, limit);
                             }
                         }
                     }

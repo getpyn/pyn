@@ -1,9 +1,15 @@
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::process::Stdio;
 use std::time::SystemTime;
-use tokio::process::Command;
-use tracing::{debug, error, info};
+use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+use bollard::query_parameters::{
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, LogsOptionsBuilder,
+    RemoveContainerOptionsBuilder, StartContainerOptions, StatsOptionsBuilder,
+    StopContainerOptionsBuilder, WaitContainerOptionsBuilder,
+};
+use bollard::Docker;
+use futures_util::{StreamExt, TryStreamExt};
+use tokio::io::AsyncWriteExt;
+use tracing::{debug, error, info, warn};
 
 use pyn_core::{load_env_file, ProjectConfig};
 
@@ -11,7 +17,86 @@ pub struct RunningContainer {
     pub name: String,
     pub container_id: String,
     pub internal_port: u16,
-    _log_task: Option<tokio::task::JoinHandle<()>>,
+    log_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for RunningContainer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.log_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Connects to the local Docker Engine via named pipe (Windows) or Unix socket (Linux/macOS),
+/// honoring `DOCKER_HOST` if set. Does not depend on the `docker` CLI binary or `PATH`.
+pub(crate) async fn connect_docker() -> Result<Docker, std::io::Error> {
+    if let Ok(client) = Docker::connect_with_defaults() {
+        if client.ping().await.is_ok() {
+            return Ok(client);
+        }
+    }
+
+    #[cfg(windows)]
+    if std::env::var_os("DOCKER_HOST").is_none() {
+        if let Ok(client) = Docker::connect_with_named_pipe(
+            r"\\.\pipe\dockerDesktopLinuxEngine",
+            120,
+            bollard::API_DEFAULT_VERSION,
+        ) {
+            if client.ping().await.is_ok() {
+                return Ok(client);
+            }
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotConnected,
+        "Cannot connect to Docker Engine (is Docker Desktop / dockerd running?)",
+    ))
+}
+
+fn memory_mb_from_stats(mem: &bollard::models::ContainerMemoryStats) -> Option<f64> {
+    let usage = mem.usage?;
+    let cache = mem
+        .stats
+        .as_ref()
+        .and_then(|s| s.get("inactive_file").or_else(|| s.get("cache")))
+        .copied()
+        .unwrap_or(0);
+    let used_bytes = usage.saturating_sub(cache);
+    Some(used_bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn has_explicit_tag_or_digest(image: &str) -> bool {
+    image.contains('@')
+        || image.rsplit('/').next().is_some_and(|last| last.contains(':'))
+}
+
+/// Queries one-shot memory usage (in MB) for a running container via the Docker Engine API.
+pub(crate) async fn get_container_memory_mb(container_id: &str) -> Option<f64> {
+    let docker = connect_docker().await.ok()?;
+    let opts = StatsOptionsBuilder::new()
+        .stream(false)
+        .one_shot(true)
+        .build();
+    let mut stream = docker.stats(container_id, Some(opts));
+    if let Some(Ok(stats)) = stream.next().await {
+        return stats.memory_stats.as_ref().and_then(memory_mb_from_stats);
+    }
+    None
+}
+
+/// Waits until a container stops running via the Docker Engine API.
+pub(crate) async fn wait_for_container_exit(container_id: &str) {
+    let Ok(docker) = connect_docker().await else {
+        return;
+    };
+    let opts = WaitContainerOptionsBuilder::new()
+        .condition("not-running")
+        .build();
+    let mut stream = docker.wait_container(container_id, Some(opts));
+    let _ = stream.next().await;
 }
 
 impl RunningContainer {
@@ -29,6 +114,8 @@ impl RunningContainer {
                 )
             })?;
 
+        let docker = connect_docker().await?;
+
         let container_port = config.container_port.unwrap_or(config.port.unwrap_or(8000));
         let ts = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -41,63 +128,99 @@ impl RunningContainer {
             config.name, container_name, image, internal_port, container_port
         );
 
-        // Pre-pull / check image to ensure it is ready
-        let pull_status = Command::new("docker")
-            .args(["pull", "--quiet", image])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        if let Ok(st) = pull_status {
-            if !st.success() {
-                debug!("[{}] docker pull returned status {:?}; will attempt to use local cache", config.name, st.code());
+        // Attempt to pull latest image; if pull fails (e.g. local-only image or offline),
+        // verify whether the image exists in the local Docker cache.
+        let mut pull_builder = CreateImageOptionsBuilder::new().from_image(image);
+        if !has_explicit_tag_or_digest(image) {
+            pull_builder = pull_builder.tag("latest");
+        }
+        let pull_opts = pull_builder.build();
+        if let Err(pull_err) = docker
+            .create_image(Some(pull_opts), None, None)
+            .try_collect::<Vec<_>>()
+            .await
+        {
+            debug!(
+                "[{}] Image pull for '{}' failed ({}); checking local Docker image cache",
+                config.name, image, pull_err
+            );
+            if let Err(inspect_err) = docker.inspect_image(image).await {
+                return Err(std::io::Error::other(format!(
+                    "Image '{}' could not be pulled ({}) and was not found locally ({})",
+                    image, pull_err, inspect_err
+                )));
             }
         }
 
-        // Merge environment: config.env_file + config.env
+        // Merge environment: config.env_file + config.env + PORT
         let mut final_env = HashMap::new();
         if let Some(env_file_path) = &config.env_file {
-            let loaded = load_env_file(env_file_path);
-            for (k, v) in loaded {
+            for (k, v) in load_env_file(env_file_path) {
                 final_env.insert(k, v);
             }
         }
         for (k, v) in &config.env {
             final_env.insert(k.clone(), v.clone());
         }
+        final_env.insert("PORT".to_string(), container_port.to_string());
 
-        // Try spawning via bollard if available, otherwise CLI
-        let container_id = Self::spawn_with_cli(
+        let container_id = Self::spawn_with_bollard(
+            &docker,
             &container_name,
             image,
             internal_port,
             container_port,
             &final_env,
             config.cmd.as_deref(),
-        ).await?;
+        )
+        .await?;
 
-        info!("[{}] Docker container started successfully (ID: {})", config.name, container_id);
+        info!(
+            "[{}] Docker container started successfully (ID: {})",
+            config.name, container_id
+        );
 
-        // Stream logs into log_file so `pyn logs` displays live container output
-        let log_task = if let Some(log_path) = &config.log_file {
-            if let Some(parent) = log_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(file) = OpenOptions::new().create(true).append(true).open(log_path) {
-                let cid = container_id.clone();
-                let handle = tokio::spawn(async move {
-                    let mut log_cmd = Command::new("docker");
-                    log_cmd.args(["logs", "-f", &cid]);
-                    if let Ok(f_clone) = file.try_clone() {
-                        log_cmd.stdout(Stdio::from(file));
-                        log_cmd.stderr(Stdio::from(f_clone));
+        // Stream container logs asynchronously into log_file so `pyn logs` works live
+        let log_task = if let Some(log_path) = config.log_file.clone() {
+            let cid = container_id.clone();
+            let proj_name = config.name.clone();
+            Some(tokio::spawn(async move {
+                if let Some(parent) = log_path.parent() {
+                    let _ = tokio::fs::create_dir_all(parent).await;
+                }
+                let mut file = match tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .await
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        warn!("[{}] Failed to open log file {:?}: {}", proj_name, log_path, e);
+                        return;
                     }
-                    let _ = log_cmd.status().await;
-                });
-                Some(handle)
-            } else {
-                None
-            }
+                };
+
+                let opts = LogsOptionsBuilder::new()
+                    .follow(true)
+                    .stdout(true)
+                    .stderr(true)
+                    .build();
+                let mut stream = docker.logs(&cid, Some(opts));
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(output) => {
+                            if file.write_all(output.as_ref()).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            debug!("[{}] Container log stream ended: {}", proj_name, e);
+                            break;
+                        }
+                    }
+                }
+            }))
         } else {
             None
         };
@@ -106,11 +229,12 @@ impl RunningContainer {
             name: config.name.clone(),
             container_id,
             internal_port,
-            _log_task: log_task,
+            log_task,
         })
     }
 
-    async fn spawn_with_cli(
+    async fn spawn_with_bollard(
+        docker: &Docker,
         container_name: &str,
         image: &str,
         internal_port: u16,
@@ -119,75 +243,69 @@ impl RunningContainer {
         cmd_override: Option<&str>,
     ) -> Result<String, std::io::Error> {
         // Ensure no stale container with this name exists
-        let _ = Command::new("docker")
-            .args(["rm", "-f", container_name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+        let rm_opts = RemoveContainerOptionsBuilder::new().force(true).build();
+        let _ = docker.remove_container(container_name, Some(rm_opts)).await;
 
-        let mut cmd = Command::new("docker");
-        cmd.args([
-            "run",
-            "-d",
-            "--name",
-            container_name,
-            "-p",
-            &format!("127.0.0.1:{}:{}", internal_port, container_port),
-        ]);
+        let port_key = format!("{}/tcp", container_port);
+        let mut port_bindings = HashMap::new();
+        port_bindings.insert(
+            port_key.clone(),
+            Some(vec![PortBinding {
+                host_ip: Some("127.0.0.1".to_string()),
+                host_port: Some(internal_port.to_string()),
+            }]),
+        );
 
-        for (k, v) in env {
-            cmd.args(["-e", &format!("{}={}", k, v)]);
+        let env_vec: Vec<String> = env.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
+
+        let cmd_vec: Option<Vec<String>> = cmd_override
+            .map(|c| {
+                c.split_whitespace()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
+
+        let body = ContainerCreateBody {
+            image: Some(image.to_string()),
+            env: Some(env_vec),
+            cmd: cmd_vec,
+            exposed_ports: Some(vec![port_key]),
+            host_config: Some(HostConfig {
+                port_bindings: Some(port_bindings),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let create_opts = CreateContainerOptionsBuilder::new()
+            .name(container_name)
+            .build();
+        let created = docker
+            .create_container(Some(create_opts), body)
+            .await
+            .map_err(|e| {
+                error!("Failed to create Docker container '{}': {}", container_name, e);
+                std::io::Error::other(format!("docker create_container failed: {}", e))
+            })?;
+
+        if let Err(e) = docker
+            .start_container(&created.id, None::<StartContainerOptions>)
+            .await
+        {
+            error!("Failed to start Docker container '{}': {}", container_name, e);
+            let cleanup_opts = RemoveContainerOptionsBuilder::new().force(true).build();
+            let _ = docker.remove_container(&created.id, Some(cleanup_opts)).await;
+            return Err(std::io::Error::other(format!("docker start_container failed: {}", e)));
         }
-        cmd.args(["-e", &format!("PORT={}", container_port)]);
 
-        cmd.arg(image);
-
-        if let Some(custom_cmd) = cmd_override {
-            for part in custom_cmd.split_whitespace() {
-                cmd.arg(part);
-            }
-        }
-
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-
-        let output = cmd.output().await?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            error!("Failed to start Docker container '{}': {}", container_name, err);
-            return Err(std::io::Error::other(format!("docker run failed: {}", err)));
-        }
-
-        let container_id = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .chars()
-            .take(12)
-            .collect::<String>();
-
-        Ok(container_id)
+        let short_id = created.id.chars().take(12).collect::<String>();
+        Ok(short_id)
     }
 
     pub async fn get_memory_mb(&self) -> Option<f64> {
-        let out = Command::new("docker")
-            .args(["stats", "--no-stream", "--format", "{{.MemUsage}}", &self.container_id])
-            .output()
-            .await
-            .ok()?;
-
-        let txt = String::from_utf8_lossy(&out.stdout);
-        // format is e.g. "23.4MiB / 512MiB"
-        if let Some((used, _)) = txt.split_once('/') {
-            let trimmed = used.trim();
-            if let Some(s) = trimmed.strip_suffix("MiB").or_else(|| trimmed.strip_suffix("MB")) {
-                return s.trim().parse::<f64>().ok();
-            } else if let Some(s) = trimmed.strip_suffix("GiB").or_else(|| trimmed.strip_suffix("GB")) {
-                return s.trim().parse::<f64>().map(|g| g * 1024.0).ok();
-            } else if let Some(s) = trimmed.strip_suffix("KiB").or_else(|| trimmed.strip_suffix("KB")) {
-                return s.trim().parse::<f64>().map(|k| k / 1024.0).ok();
-            }
-        }
-        None
+        get_container_memory_mb(&self.container_id).await
     }
 
     pub async fn terminate(&self, drain_secs: u64) {
@@ -196,12 +314,57 @@ impl RunningContainer {
             self.name, self.container_id, drain_secs
         );
 
-        let mut cmd = Command::new("docker");
-        cmd.args(["stop", "-t", &drain_secs.to_string(), &self.container_id]);
-        let _ = cmd.output().await;
+        if let Some(handle) = &self.log_task {
+            handle.abort();
+        }
 
-        // Clean up container once stopped
-        let _ = Command::new("docker").args(["rm", "-f", &self.container_id]).output().await;
-        debug!("[{}] Docker container {} stopped and removed", self.name, self.container_id);
+        match connect_docker().await {
+            Ok(docker) => {
+                let stop_opts = StopContainerOptionsBuilder::new()
+                    .t(drain_secs.min(i32::MAX as u64) as i32)
+                    .build();
+                let _ = docker.stop_container(&self.container_id, Some(stop_opts)).await;
+
+                let rm_opts = RemoveContainerOptionsBuilder::new().force(true).build();
+                let _ = docker.remove_container(&self.container_id, Some(rm_opts)).await;
+                debug!("[{}] Docker container {} stopped and removed", self.name, self.container_id);
+            }
+            Err(e) => {
+                warn!(
+                    "[{}] Could not connect to Docker to terminate container {}: {}",
+                    self.name, self.container_id, e
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bollard::models::ContainerMemoryStats;
+
+    #[test]
+    fn test_has_explicit_tag_or_digest() {
+        assert!(!has_explicit_tag_or_digest("nginx"));
+        assert!(!has_explicit_tag_or_digest("localhost:5000/myuser/api"));
+        assert!(has_explicit_tag_or_digest("sms-plugin:latest"));
+        assert!(has_explicit_tag_or_digest("localhost:5000/myuser/api:v2"));
+        assert!(has_explicit_tag_or_digest("nginx@sha256:abcdef"));
+    }
+
+    #[test]
+    fn test_memory_mb_from_stats() {
+        let mut stats_v2 = HashMap::new();
+        stats_v2.insert("inactive_file".to_string(), 10 * 1024 * 1024);
+        let mem = ContainerMemoryStats {
+            usage: Some(50 * 1024 * 1024),
+            stats: Some(stats_v2),
+            ..Default::default()
+        };
+        assert_eq!(memory_mb_from_stats(&mem), Some(40.0));
+
+        let mem_empty = ContainerMemoryStats::default();
+        assert_eq!(memory_mb_from_stats(&mem_empty), None);
     }
 }
