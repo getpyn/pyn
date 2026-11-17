@@ -114,7 +114,20 @@ impl RunningProcess {
         #[cfg(windows)]
         {
             if drain_secs > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(drain_secs)).await;
+                let start = std::time::Instant::now();
+                let drain_duration = std::time::Duration::from_secs(drain_secs);
+                while start.elapsed() < drain_duration {
+                    match self.child.try_wait() {
+                        Ok(Some(status)) => {
+                            info!("[{}] Process exited gracefully with status {:?}", self.name, status);
+                            return;
+                        }
+                        Ok(None) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
             // On Windows, Job Object or kill will terminate process tree
             let _ = self.child.kill().await;

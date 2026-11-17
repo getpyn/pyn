@@ -18,6 +18,17 @@ pub async fn run_daemon_with_shutdown(
 ) -> Result<(), anyhow::Error> {
     info!("Starting PYN background daemon...");
 
+    #[cfg(unix)]
+    {
+        pyn_process::unix_subreaper::subreaper::set_subreaper();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                pyn_process::unix_subreaper::subreaper::reap_zombies();
+            }
+        });
+    }
+
     let config_path = get_default_config_path();
     let mut config = if config_path.exists() {
         PynConfig::load_from_file(&config_path).unwrap_or_else(|e| {
@@ -26,18 +37,19 @@ pub async fn run_daemon_with_shutdown(
         })
     } else {
         // Check for docker-compose.yml or docker.yaml in root
-        let docker_path = std::path::Path::new("docker.yaml");
-        let compose_path = std::path::Path::new("docker-compose.yml");
+        let root = pyn_core::get_pyn_root();
+        let docker_path = root.join("docker.yaml");
+        let compose_path = root.join("docker-compose.yml");
 
         if docker_path.exists() {
             let mut cfg = PynConfig::default();
-            if let Ok(projects) = parse_docker_compose(docker_path, &cfg.log_dir) {
+            if let Ok(projects) = parse_docker_compose(&docker_path, &cfg.log_dir) {
                 cfg.projects = projects;
             }
             cfg
         } else if compose_path.exists() {
             let mut cfg = PynConfig::default();
-            if let Ok(projects) = parse_docker_compose(compose_path, &cfg.log_dir) {
+            if let Ok(projects) = parse_docker_compose(&compose_path, &cfg.log_dir) {
                 cfg.projects = projects;
             }
             cfg

@@ -29,13 +29,14 @@ Supervise, monitor, and zero-downtime hot-swap any application — Node.js, Pyth
   - `post_start`: Trigger cache warmups or deployment webhooks once the application is verified healthy (`200 OK`).
 - **Native Desktop GUI**: Real-time management dashboard (`pyn-gui.exe`) featuring a compact 840x500 footprint, live latency probes, memory meters, and modal inspector cards.
 - **Automated Log Rotation**: Built-in size-based rotation (`max_log_mb`) and backup retention (`log_backups`) for stdout and stderr streams.
-- **Docker & Compose Integration**: Native support for Docker container stacks, blue-green container replacements, and `x-pyn` extensions inside `docker-compose.yml`.
+- **Explicit Docker & Compose Integration**: Native `bollard` Docker Engine integration (`pyn add <image> --docker`) verifies the Docker daemon, inspects/pulls images, auto-detects `ExposedPorts`, and performs zero-downtime blue-green image swaps without touching your `Dockerfile` or CI/CD pipeline.
+- **Zero-Clutter Global Config Storage**: `pyn add` saves project definitions globally (`C:\pyn\data\projects\` on Windows / `/etc/pyn/data/projects/` on Linux) without polluting your repositories. Inspect live details anytime with `pyn info` or edit configs with `pyn config --edit`.
 
 ---
 
 ## Raw Configuration Reference
 
-Every project can be configured via a local `pyn.yaml` in its repository or globally via `config.yaml`.
+Every project registered with `pyn add` is stored globally in `<root>\data\projects\<name>.yaml` (`C:\pyn\data\projects\` on Windows, `/etc/pyn/data/projects/` on Linux) so your source repositories stay completely clean. Optional local `pyn.yaml` files and `config.yaml` overrides are also supported.
 
 ### Complete `pyn.yaml` Specification
 
@@ -122,10 +123,10 @@ projects:
 1. Download and run `pyn-setup.exe` (select **Full**, **GUI only**, or **CLI only**).
 2. The installer automatically registers PYN as a native background Windows Service (`pyn.exe service`).
 
-To manage the service manually from an elevated terminal:
+To manage the service manually from an elevated terminal (`sc.exe stop pyn` drains all active processes cleanly and preserves their running state for the next start):
 ```powershell
 sc.exe start pyn     # Start daemon service
-sc.exe stop pyn      # Stop daemon service
+sc.exe stop pyn      # Gracefully stop daemon service
 ```
 
 ### Linux (Ubuntu / Debian / RHEL)
@@ -133,8 +134,9 @@ sc.exe stop pyn      # Stop daemon service
 # Copy binary to system path
 sudo cp pyn /usr/local/bin/
 
-# Register and start systemd service
-sudo pyn service install
+# Run via systemd unit (ExecStart=/usr/local/bin/pyn daemon)
+sudo systemctl start pyn
+sudo systemctl stop pyn
 ```
 
 ---
@@ -146,36 +148,46 @@ All CLI commands communicate with the local background daemon over an HMAC-authe
 | Command | Action |
 |---|---|
 | `pyn list [project]` | Display table of all registered projects (Runtime, Public/Internal Ports, PID/CID, Memory, Status, Health). |
-| `pyn add <path>` | Register a project from a repository containing `pyn.yaml` (e.g. `pyn add .` or `pyn add C:\apps\api`). |
-| `pyn add [path] --name --port` | Register a project on-the-fly via flags (`--cmd`, `--cwd`, `--health-check`) without needing a YAML file. |
-| `pyn remove <project>` | Unregister a project from the daemon, close proxy listeners, and purge state (alias `pyn rm`). |
-| `pyn start <project>` | Start a specific registered project. |
-| `pyn stop <project>` | Gracefully stop a running project with connection draining. |
-| `pyn restart <project>` | Zero-downtime hot-swap with automatic failure rollback. |
-| `pyn restart <project> -f` | Force immediate hard restart (bypassing connection drain). |
-| `pyn restart <project> --image <tag>` | Blue-green hot-swap to a new Docker container image. |
-| `pyn logs <project>` | View or stream stdout and stderr logs (`-n <lines>`, `-f` to follow). |
+| `pyn add [target]` | Auto-detect bare-metal app in directory (ignores `Dockerfile`), load explicit YAML/Compose file, or pass `--port` / `--cmd`. Saves globally as `STOPPED`. |
+| `pyn add <image> --docker` | Verify Docker Engine & image (inspect/pull), auto-detect `ExposedPorts`, and register container (`--port`, `--container-port`, `--name`). |
+| `pyn remove [project]` | Unregister a project (or current folder), close proxy listeners, purge global YAML & state (alias `pyn rm`). |
+| `pyn start [project] [--all]` | Start one registered project (or current folder) or all registered projects (`--all`). |
+| `pyn stop [project] [--all]` | Gracefully stop one running project (or current folder) or all projects (`--all`) with connection draining. |
+| `pyn restart [project] [--all]` | Zero-downtime hot-swap with automatic failure rollback (`-f` force, `--image <tag>` container swap). |
+| `pyn info [project]` | Show complete configuration and live runtime details (automatically masks `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `KEY`, `AUTH` env vars). |
+| `pyn config [project] [-e]` | View global project configs or open them directly in your editor/folder browser (`--edit`). |
+| `pyn logs [project]` | View or stream stdout and stderr logs (`-n <lines>`, `-f` to follow). |
+| `pyn init [-f]` | Optional: generate a starter `pyn.yaml` template in the current directory. |
 | `pyn daemon` | Run the PYN daemon in foreground (for container PID 1 or debugging). |
+| `pyn service` | Windows Service entry point invoked by the Service Control Manager. |
+| `pyn completion [shell] [--install]` | Generate or install shell tab completion (`powershell`, `bash`, `zsh`, `fish`). |
 
-### Understanding `pyn add` & Working Directories
+### Understanding `pyn add` Workflows
 
-1. **Repository Mode (`pyn.yaml`)**:
+1. **Bare-Metal (Zero Config Files in Repo)**:
    ```bash
-   pyn add .                  # Registers current directory
-   pyn add C:\projects\api    # Registers specific directory
+   cd C:\projects\my-api
+   pyn add --port 8000                              # Auto-detects Node/Python/Go/Rust/Static (ignores Dockerfile)
+   pyn add --name api --port 8000 --cmd "node server.js"
+   pyn start api                                    # Makes it live
    ```
 
-2. **Flag Mode (Zero Configuration File)**:
-   - **Inside your project folder**: PYN automatically saves your current directory as the working directory (`cwd`):
-     ```bash
-     cd C:\projects\my-api
-     pyn add --name my-api --port 3000 --cmd "node app.js"
-     ```
-   - **From outside the project folder**: Pass the path directly or use `--cwd`:
-     ```bash
-     pyn add C:\projects\my-api --name my-api --port 3000 --cmd "node app.js"
-     pyn add --name my-api --port 3000 --cmd "node app.js" --cwd C:\projects\my-api
-     ```
+2. **Docker Containers (Explicit `--docker`, Untouched Dockerfile)**:
+   ```bash
+   pyn add myuser/frontend:latest --docker --port 3000
+   pyn add myuser/backend:latest --docker --port 8000 --container-port 8080 --name backend
+   pyn start --all
+   ```
+   To deploy a new image tag with zero downtime:
+   ```bash
+   pyn restart backend --image myuser/backend:v2
+   ```
+
+3. **Explicit Directory / Compose File**:
+   ```bash
+   pyn add .                                        # Auto-detects current folder and saves globally
+   pyn add docker-compose.yml                       # Registers compose services explicitly
+   ```
 
 ---
 

@@ -30,6 +30,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sysinfo = "0.30"
 notify = "6.1"
+rand = "0.8"
 eframe = "0.27"
 egui = "0.27"
 pyn-core = { path = "crates/pyn-core" }

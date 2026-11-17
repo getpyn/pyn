@@ -857,7 +857,12 @@ fn install_completion(shell: ShellType) -> Result<(), Box<dyn std::error::Error>
                     docs.join("PowerShell").join("Microsoft.PowerShell_profile.ps1"),
                 ];
 
-                let hook = "\nif (Get-Command pyn -ErrorAction SilentlyContinue) { pyn completion powershell | Out-String | Invoke-Expression } elseif (Test-Path 'C:\\pyn\\pyn.exe') { & 'C:\\pyn\\pyn.exe' completion powershell | Out-String | Invoke-Expression }\n";
+                let pyn_exe = pyn_core::get_pyn_root().join("pyn.exe");
+                let pyn_exe_str = pyn_exe.to_string_lossy();
+                let hook = format!(
+                    "\nif (Get-Command pyn -ErrorAction SilentlyContinue) {{ pyn completion powershell | Out-String | Invoke-Expression }} elseif (Test-Path '{}') {{ & '{}' completion powershell | Out-String | Invoke-Expression }}\n",
+                    pyn_exe_str, pyn_exe_str
+                );
                 let mut installed_any = false;
 
                 for path in &profile_targets {
@@ -867,7 +872,7 @@ fn install_completion(shell: ShellType) -> Result<(), Box<dyn std::error::Error>
                     let existing = std::fs::read_to_string(path).unwrap_or_default();
                     if !existing.contains("pyn completion") {
                         let mut new_content = existing;
-                        new_content.push_str(hook);
+                        new_content.push_str(&hook);
                         if std::fs::write(path, new_content).is_ok() {
                             println!("{} Installed completion hook in {:?}", "✓".green().bold(), path);
                             installed_any = true;
@@ -942,6 +947,10 @@ fn print_completion(shell: ShellType) {
         .map(|s| s.get_name().to_string())
         .collect();
 
+    let reg_path = pyn_core::get_pyn_data_dir().join("registered.json");
+    let reg_path_display = reg_path.to_string_lossy();
+    let reg_path_forward = reg_path_display.replace('\\', "/");
+
     match shell {
         ShellType::Powershell => {
             let sc_array = subcommands
@@ -976,7 +985,7 @@ r#"Register-ArgumentCompleter -Native -CommandName pyn -ScriptBlock {{
 
     # 2. Dynamic Project name completion for project commands
     if ($subcommand -in @('start', 'stop', 'restart', 'logs', 'log', 'remove', 'rm', 'list', 'info', 'config')) {{
-        $regPath = "C:\pyn\data\registered.json"
+        $regPath = "{reg_path}"
         if (-not (Test-Path $regPath)) {{
             $regPath = "$env:LOCALAPPDATA\pyn\data\registered.json"
         }}
@@ -1004,14 +1013,15 @@ r#"Register-ArgumentCompleter -Native -CommandName pyn -ScriptBlock {{
         return
     }}
 }}"#,
-                subcommands = sc_array
+                subcommands = sc_array,
+                reg_path = reg_path_display
             );
         }
         ShellType::Fish => {
             let sc_str = subcommands.join(" ");
             println!(
 r#"function __pyn_projects
-    set -l reg_files "C:/pyn/data/registered.json" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json"
+    set -l reg_files "{reg_path_forward}" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json"
     for f in $reg_files
         if test -f "$f"
             cat "$f" 2>/dev/null | grep -o '"[^"]*":' | tr -d '":'
@@ -1028,7 +1038,8 @@ complete -c pyn -n "__fish_seen_subcommand_from restart" -s f -l force -d "Force
 complete -c pyn -n "__fish_seen_subcommand_from logs log" -s n -l lines -d "Number of lines"
 complete -c pyn -n "__fish_seen_subcommand_from logs log" -s f -l follow -d "Follow live log stream"
 "#,
-                subcommands = sc_str
+                subcommands = sc_str,
+                reg_path_forward = reg_path_forward
             );
         }
         ShellType::Bash => {
@@ -1047,7 +1058,7 @@ r#"_pyn_completions() {{
 
     case "$subcmd" in
         start|stop|restart|logs|log|remove|rm|list|info|config)
-            local reg_files=("C:/pyn/data/registered.json" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json")
+            local reg_files=("{reg_path_forward}" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json")
             local projects=""
             for f in "${{reg_files[@]}}"; do
                 if [ -f "$f" ]; then
@@ -1062,7 +1073,8 @@ r#"_pyn_completions() {{
 }}
 complete -F _pyn_completions pyn
 "#,
-                subcommands = sc_str
+                subcommands = sc_str,
+                reg_path_forward = reg_path_forward
             );
         }
         ShellType::Zsh => {
@@ -1078,6 +1090,12 @@ fn save_and_register_project(
     ipc_port: u16,
     token: Option<&str>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if !pyn_core::is_valid_project_name(&proj_cfg.name) {
+        return Err(format!(
+            "Invalid project name '{}': must be alphanumeric, underscores, or hyphens (1-100 chars, no path characters)",
+            proj_cfg.name
+        ).into());
+    }
     let projects_dir = get_pyn_projects_dir();
     fs::create_dir_all(&projects_dir)?;
     let save_path = projects_dir.join(format!("{}.yaml", proj_cfg.name));

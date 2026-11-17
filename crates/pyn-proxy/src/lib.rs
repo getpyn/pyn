@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 pub struct ProjectProxy {
     public_port: u16,
@@ -16,13 +16,14 @@ impl ProjectProxy {
     pub async fn start(public_port: u16, initial_internal_port: Option<u16>) -> Result<Self, std::io::Error> {
         let addr: SocketAddr = format!("0.0.0.0:{}", public_port)
             .parse()
-            .unwrap();
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let listener = TcpListener::bind(addr).await?;
         info!("Proxy listening on public port {}", public_port);
 
         let (port_tx, port_rx) = watch::channel(initial_internal_port);
         let cancel_token = CancellationToken::new();
         let loop_cancel = cancel_token.clone();
+        let connection_limit = Arc::new(Semaphore::new(8192));
 
         tokio::spawn(async move {
             loop {
@@ -36,7 +37,16 @@ impl ProjectProxy {
                             Ok((client_stream, client_addr)) => {
                                 let current_target = *port_rx.borrow();
                                 if let Some(target_port) = current_target {
+                                    let permit = match connection_limit.clone().try_acquire_owned() {
+                                        Ok(p) => p,
+                                        Err(_) => {
+                                            warn!("Proxy on port {} reached concurrency limit (8192), dropping incoming connection", public_port);
+                                            drop(client_stream);
+                                            continue;
+                                        }
+                                    };
                                     tokio::spawn(async move {
+                                        let _permit = permit;
                                         if let Err(e) = handle_connection(client_stream, target_port).await {
                                             debug!("Proxy connection error (client {} -> :{}): {}", client_addr, target_port, e);
                                         }
@@ -79,17 +89,13 @@ impl ProjectProxy {
 }
 
 async fn handle_connection(mut client_stream: TcpStream, target_port: u16) -> std::io::Result<()> {
-    let target_addr: SocketAddr = format!("127.0.0.1:{}", target_port).parse().unwrap();
+    let target_addr: SocketAddr = format!("127.0.0.1:{}", target_port)
+        .parse()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let mut server_stream = TcpStream::connect(target_addr).await?;
 
-    let (mut client_read, mut client_write) = client_stream.split();
-    let (mut server_read, mut server_write) = server_stream.split();
-
-    let client_to_server = tokio::io::copy(&mut client_read, &mut server_write);
-    let server_to_client = tokio::io::copy(&mut server_read, &mut client_write);
-
-    // Bidirectional copy
-    let _ = tokio::try_join!(client_to_server, server_to_client);
+    // Bidirectional copy with correct TCP half-close propagation
+    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut server_stream).await;
     Ok(())
 }
 

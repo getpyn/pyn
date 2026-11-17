@@ -49,6 +49,20 @@ impl IpcServer {
     }
 }
 
+const MAX_IPC_BODY_SIZE: usize = 10 * 1024 * 1024; // 10 MB limit
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let res = a
+        .as_bytes()
+        .iter()
+        .zip(b.as_bytes())
+        .fold(0, |acc, (x, y)| acc | (x ^ y));
+    res == 0
+}
+
 async fn handle_ipc_client(
     mut stream: TcpStream,
     supervisor: Arc<Supervisor>,
@@ -66,19 +80,39 @@ async fn handle_ipc_client(
             _ => return,
         };
         buffer.extend_from_slice(&chunk[..n]);
-        if buffer.len() > 10 * 1024 * 1024 { // 10 MB safety ceiling
+        if buffer.len() > MAX_IPC_BODY_SIZE {
+            send_response(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                json!({"error": "Headers exceed maximum allowed size"}),
+            )
+            .await;
             return;
         }
         if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
             header_end = Some(pos);
             let header_str = String::from_utf8_lossy(&buffer[..pos]);
             for line in header_str.lines() {
-                if let Some(val) = line.strip_prefix("Content-Length:") {
-                    content_length = val.trim().parse::<usize>().unwrap_or(0);
-                    break;
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("Content-Length") {
+                        content_length = v.trim().parse::<usize>().unwrap_or(0);
+                        break;
+                    }
                 }
             }
         }
+    }
+
+    if content_length > MAX_IPC_BODY_SIZE {
+        send_response(
+            &mut stream,
+            413,
+            "Payload Too Large",
+            json!({"error": format!("Payload of {} bytes exceeds 10 MB limit", content_length)}),
+        )
+        .await;
+        return;
     }
 
     let header_pos = header_end.unwrap();
@@ -110,11 +144,14 @@ async fn handle_ipc_client(
     let method = parts[0];
     let path = parts[1];
 
-    // Auth check
+    // Auth check using constant-time comparison
     let mut authed = false;
     for line in lines {
-        if let Some(token_val) = line.strip_prefix("X-Auth-Token:") {
-            if token_val.trim() == auth_token {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("X-Auth-Token")
+                && constant_time_eq(v.trim(), &auth_token)
+                && !auth_token.is_empty()
+            {
                 authed = true;
                 break;
             }
@@ -143,21 +180,33 @@ async fn handle_ipc_client(
             })).await;
         }
         ("POST", "/start") => {
-            let project = body_json["project"].as_str().unwrap_or("");
+            let project = body_json["project"].as_str().unwrap_or("").trim();
+            if !pyn_core::is_valid_project_name(project) {
+                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
+                return;
+            }
             match supervisor.start_project(project).await {
                 Ok(_) => send_response(&mut stream, 200, "OK", json!({"status": "started", "project": project})).await,
                 Err(e) => send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await,
             }
         }
         ("POST", "/stop") => {
-            let project = body_json["project"].as_str().unwrap_or("");
+            let project = body_json["project"].as_str().unwrap_or("").trim();
+            if !pyn_core::is_valid_project_name(project) {
+                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
+                return;
+            }
             match supervisor.stop_project(project).await {
                 Ok(_) => send_response(&mut stream, 200, "OK", json!({"status": "stopped", "project": project})).await,
                 Err(e) => send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await,
             }
         }
         ("POST", "/restart") => {
-            let project = body_json["project"].as_str().unwrap_or("");
+            let project = body_json["project"].as_str().unwrap_or("").trim();
+            if !pyn_core::is_valid_project_name(project) {
+                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
+                return;
+            }
             let force = body_json["force"].as_bool().unwrap_or(false);
             let image = body_json["image"].as_str();
 
@@ -180,7 +229,11 @@ async fn handle_ipc_client(
             }
         }
         ("POST", "/info") => {
-            let project = body_json["project"].as_str().unwrap_or("");
+            let project = body_json["project"].as_str().unwrap_or("").trim();
+            if !pyn_core::is_valid_project_name(project) {
+                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
+                return;
+            }
             if let Some(mut info) = supervisor.get_project_info(project).await {
                 let reg = pyn_core::RegistryManager::new(None);
                 let cfg_path = reg.list().get(project).cloned().or_else(|| {
@@ -197,6 +250,10 @@ async fn handle_ipc_client(
             match serde_json::from_value::<pyn_core::ProjectConfig>(body_json.clone()) {
                 Ok(cfg) => {
                     let name = cfg.name.clone();
+                    if !pyn_core::is_valid_project_name(&name) {
+                        send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", name)})).await;
+                        return;
+                    }
                     match supervisor.add_project(cfg).await {
                         Ok(_) => send_response(&mut stream, 200, "OK", json!({"status": "added", "project": name})).await,
                         Err(e) => send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await,
@@ -211,6 +268,10 @@ async fn handle_ipc_client(
             match pyn_core::load_single_project_file(path) {
                 Ok(cfg) => {
                     let name = cfg.name.clone();
+                    if !pyn_core::is_valid_project_name(&name) {
+                        send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", name)})).await;
+                        return;
+                    }
                     let reg = pyn_core::RegistryManager::new(None);
                     let _ = reg.register(&name, path);
                     match supervisor.add_project(cfg).await {
@@ -223,8 +284,8 @@ async fn handle_ipc_client(
         }
         ("POST", "/unlink") => {
             let project = body_json["project"].as_str().unwrap_or("").trim();
-            if project.is_empty() {
-                send_response(&mut stream, 400, "Bad Request", json!({"error": "Project name is required"})).await;
+            if !pyn_core::is_valid_project_name(project) {
+                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
                 return;
             }
             let reg = pyn_core::RegistryManager::new(None);
@@ -250,4 +311,18 @@ async fn send_response(stream: &mut TcpStream, code: u16, status: &str, body: se
         code, status, body_str.len(), body_str
     );
     let _ = stream.write_all(response.as_bytes()).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq("abcdef123456", "abcdef123456"));
+        assert!(!constant_time_eq("abcdef123456", "abcdef123457"));
+        assert!(!constant_time_eq("abcdef123456", "abcdef"));
+        assert!(!constant_time_eq("", "abcdef"));
+        assert!(constant_time_eq("", ""));
+    }
 }

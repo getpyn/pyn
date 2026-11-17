@@ -9,8 +9,9 @@ pub mod state;
 
 pub use auth::get_or_create_auth_token;
 pub use config::{
-    auto_detect_project_in_dir, derive_name_from_image, find_free_public_port, load_env_file,
-    load_single_project_file, HealthCheckType, ProjectConfig, PynConfig,
+    auto_detect_project_in_dir, derive_name_from_image, find_free_public_port,
+    is_valid_project_name, load_env_file, load_single_project_file, HealthCheckType,
+    ProjectConfig, PynConfig,
 };
 pub use docker_compose::parse_docker_compose;
 pub use health::{probe_endpoint, wait_for_health};

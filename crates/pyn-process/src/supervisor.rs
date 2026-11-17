@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
@@ -35,6 +35,7 @@ pub struct Supervisor {
     port_allocator: PortAllocator,
     proxy_manager: Arc<ProxyManager>,
     state_manager: Arc<StateManager>,
+    restarting_projects: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Supervisor {
@@ -67,6 +68,7 @@ impl Supervisor {
             port_allocator,
             proxy_manager,
             state_manager,
+            restarting_projects: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -169,6 +171,26 @@ impl Supervisor {
 
     /// Zero-downtime hot-swap restart with health-gated automatic rollback
     pub async fn restart_project(
+        self: &Arc<Self>,
+        name: &str,
+        force: bool,
+        image_override: Option<&str>,
+    ) -> Result<(), String> {
+        // Prevent concurrent duplicate restarts for the same project
+        {
+            let mut restarting = self.restarting_projects.lock().await;
+            if !restarting.insert(name.to_string()) {
+                warn!("Restart already in progress for project '{}', skipping duplicate request", name);
+                return Ok(());
+            }
+        }
+
+        let res = self.restart_project_inner(name, force, image_override).await;
+        self.restarting_projects.lock().await.remove(name);
+        res
+    }
+
+    async fn restart_project_inner(
         self: &Arc<Self>,
         name: &str,
         force: bool,
@@ -447,14 +469,18 @@ impl Supervisor {
             }
         }
 
-        for (name, mut inst, drain) in to_terminate {
-            match &mut inst {
-                ProjectInstance::Process(p) => p.terminate(drain).await,
-                ProjectInstance::Container(c) => c.terminate(drain).await,
+        let futures = to_terminate.into_iter().map(|(name, mut inst, drain)| {
+            let state_manager = Arc::clone(&self.state_manager);
+            async move {
+                match &mut inst {
+                    ProjectInstance::Process(p) => p.terminate(drain).await,
+                    ProjectInstance::Container(c) => c.terminate(drain).await,
+                }
+                state_manager.update_runtime_info(&name, None, None, None).await;
+                info!("Project '{}' stopped during daemon shutdown", name);
             }
-            self.state_manager.update_runtime_info(&name, None, None, None).await;
-            info!("Project '{}' stopped during daemon shutdown", name);
-        }
+        });
+        futures_util::future::join_all(futures).await;
     }
 
     pub async fn get_project_info(&self, name: &str) -> Option<ProjectInfoDto> {
@@ -514,11 +540,23 @@ impl Supervisor {
                 use sysinfo::{Pid, System};
                 let mut sys = System::new();
                 let pid_sys = Pid::from(p as usize);
+                sys.refresh_process(pid_sys);
+                let initial_start = sys.process(pid_sys).map(|pr| pr.start_time());
+
                 loop {
                     tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    sys.refresh_processes();
-                    if sys.process(pid_sys).is_none() {
+                    if !sys.refresh_process(pid_sys) {
                         break;
+                    }
+                    if let Some(init_start) = initial_start {
+                        if let Some(pr) = sys.process(pid_sys) {
+                            if pr.start_time() != init_start {
+                                // Process was killed and PID was reused by another process
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
                     }
                 }
             }

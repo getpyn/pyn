@@ -305,12 +305,7 @@ impl RunningContainer {
         let env_vec: Vec<String> = env.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
 
         let cmd_vec: Option<Vec<String>> = cmd_override
-            .map(|c| {
-                c.split_whitespace()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-            })
+            .map(split_shell_args)
             .filter(|v| !v.is_empty());
 
         let body = ContainerCreateBody {
@@ -385,10 +380,51 @@ impl RunningContainer {
     }
 }
 
+pub(crate) fn split_shell_args(s: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+
+    for c in s.chars() {
+        if escaped {
+            current.push(c);
+            escaped = false;
+        } else if c == '\\' && !in_single_quote {
+            escaped = true;
+        } else if c == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+        } else if c == '"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+        } else if c.is_whitespace() && !in_single_quote && !in_double_quote {
+            if !current.is_empty() {
+                args.push(current.clone());
+                current.clear();
+            }
+        } else {
+            current.push(c);
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use bollard::models::ContainerMemoryStats;
+
+    #[test]
+    fn test_split_shell_args() {
+        let args = split_shell_args("python -c \"import sys; print('hello')\" --port 8080");
+        assert_eq!(args, vec!["python", "-c", "import sys; print('hello')", "--port", "8080"]);
+
+        let single = split_shell_args("app --msg 'hello world'");
+        assert_eq!(single, vec!["app", "--msg", "hello world"]);
+    }
 
     #[test]
     fn test_has_explicit_tag_or_digest() {

@@ -22,4 +22,22 @@ pub mod subreaper {
         let sig = if sigkill { Signal::SIGKILL } else { Signal::SIGTERM };
         let _ = kill(pgid, sig);
     }
+
+    pub fn reap_zombies() {
+        use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+        use nix::unistd::Pid;
+
+        loop {
+            match waitpid(Pid::from_raw(-1), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::Exited(pid, status)) => {
+                    debug!("Reaped orphaned child process {} (status {})", pid, status);
+                }
+                Ok(WaitStatus::Signaled(pid, sig, _)) => {
+                    debug!("Reaped orphaned child process {} (signal {:?})", pid, sig);
+                }
+                Ok(WaitStatus::StillAlive) | Err(_) => break,
+                _ => break,
+            }
+        }
+    }
 }
