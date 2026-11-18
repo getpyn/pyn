@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::error;
 
 use crate::path::get_default_state_path;
 
@@ -14,20 +15,34 @@ pub enum TargetState {
     Stopped,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct ProjectState {
     pub target_state: TargetState,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// Process start time (seconds since epoch). With `pid` it identifies the exact process,
+    /// so a leftover from a previous daemon run is never confused with a recycled PID.
+    #[serde(default)]
+    pub pid_start_time: Option<u64>,
     #[serde(default)]
     pub container_id: Option<String>,
     #[serde(default)]
     pub internal_port: Option<u16>,
 }
 
+/// What is running for a project right now (written whenever an instance starts or stops).
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeRecord {
+    pub pid: Option<u32>,
+    pub pid_start_time: Option<u64>,
+    pub internal_port: Option<u16>,
+    pub container_id: Option<String>,
+}
+
+/// Owner of `state.json`. Keeps the state in memory and writes it durably on every change.
 pub struct StateManager {
     state_file: PathBuf,
-    lock: Mutex<()>,
+    state: Mutex<HashMap<String, ProjectState>>,
 }
 
 impl StateManager {
@@ -36,94 +51,165 @@ impl StateManager {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        Self {
-            state_file: path,
-            lock: Mutex::new(()),
-        }
-    }
-
-    fn read_unlocked(&self) -> HashMap<String, ProjectState> {
-        if !self.state_file.exists() {
-            return HashMap::new();
-        }
-        match std::fs::read_to_string(&self.state_file) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-            Err(e) => {
-                warn!("Failed to read state file {:?}: {}", self.state_file, e);
-                HashMap::new()
-            }
-        }
-    }
-
-    fn write_unlocked(&self, state: &HashMap<String, ProjectState>) -> std::io::Result<()> {
-        let tmp_path = self.state_file.with_extension("tmp");
-        let json_data = serde_json::to_string_pretty(state)?;
-        std::fs::write(&tmp_path, json_data)?;
-        std::fs::rename(&tmp_path, &self.state_file)?;
-        Ok(())
+        let state = load(&path);
+        Self { state_file: path, state: Mutex::new(state) }
     }
 
     pub async fn get_target_state(&self, name: &str) -> TargetState {
-        let _guard = self.lock.lock().await;
-        let map = self.read_unlocked();
-        map.get(name)
-            .map(|s| s.target_state.clone())
-            .unwrap_or(TargetState::Stopped)
+        self.state.lock().await.get(name).map(|s| s.target_state.clone()).unwrap_or_default()
     }
 
-    pub async fn set_target_state(&self, name: &str, state: TargetState) {
-        let _guard = self.lock.lock().await;
-        let mut map = self.read_unlocked();
-        let entry = map.entry(name.to_string()).or_default();
-        entry.target_state = state;
-        let _ = self.write_unlocked(&map);
+    /// Copy of every project's persisted state (used to clean up leftovers at startup).
+    pub async fn snapshot(&self) -> HashMap<String, ProjectState> {
+        self.state.lock().await.clone()
     }
 
-    pub async fn update_runtime_info(&self, name: &str, pid: Option<u32>, internal_port: Option<u16>, container_id: Option<String>) {
-        let _guard = self.lock.lock().await;
-        let mut map = self.read_unlocked();
-        let entry = map.entry(name.to_string()).or_default();
-        entry.pid = pid;
-        entry.internal_port = internal_port;
-        entry.container_id = container_id;
-        let _ = self.write_unlocked(&map);
+    pub async fn set_target_state(&self, name: &str, target: TargetState) {
+        self.update(name, |entry| entry.target_state = target).await;
+    }
+
+    pub async fn update_runtime_info(&self, name: &str, record: RuntimeRecord) {
+        self.update(name, |entry| {
+            entry.pid = record.pid;
+            entry.pid_start_time = record.pid_start_time;
+            entry.internal_port = record.internal_port;
+            entry.container_id = record.container_id;
+        })
+        .await;
     }
 
     pub async fn remove_project(&self, name: &str) {
-        let _guard = self.lock.lock().await;
-        let mut map = self.read_unlocked();
-        if map.remove(name).is_some() {
-            let _ = self.write_unlocked(&map);
+        let mut state = self.state.lock().await;
+        if state.remove(name).is_some() {
+            self.persist(&state).await;
         }
     }
+
+    async fn update(&self, name: &str, change: impl FnOnce(&mut ProjectState)) {
+        let mut state = self.state.lock().await;
+        let entry = state.entry(name.to_string()).or_default();
+        let before = entry.clone();
+        change(entry);
+        if *entry != before {
+            self.persist(&state).await;
+        }
+    }
+
+    /// Writes while the lock is held, so writes land in the same order as the changes.
+    async fn persist(&self, state: &HashMap<String, ProjectState>) {
+        let json = match serde_json::to_vec_pretty(state) {
+            Ok(json) => json,
+            Err(e) => {
+                error!("Could not serialise state: {}", e);
+                return;
+            }
+        };
+        let path = self.state_file.clone();
+        let result = tokio::task::spawn_blocking(move || write_durably(&path, &json)).await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error!("Could not write state file {:?}: {} (changes are kept in memory)", self.state_file, e),
+            Err(e) => error!("State write task failed: {}", e),
+        }
+    }
+}
+
+fn load(path: &Path) -> HashMap<String, ProjectState> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) => {
+            error!("Could not read state file {:?}: {}. Starting with empty state.", path, e);
+            return HashMap::new();
+        }
+    };
+    match serde_json::from_str(&content) {
+        Ok(state) => state,
+        Err(e) => {
+            // Keep the broken file for inspection instead of silently overwriting it.
+            let backup = path.with_extension(format!("corrupt-{}", unix_now()));
+            let _ = std::fs::rename(path, &backup);
+            error!(
+                "State file {:?} is corrupt ({}). Moved it to {:?}; projects will not auto-start until started again.",
+                path, e, backup
+            );
+            HashMap::new()
+        }
+    }
+}
+
+/// tmp file → fsync → rename → fsync dir: after a crash or power loss the file is either the old or the new version.
+fn write_durably(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp_path = path.with_extension("tmp");
+    {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, path)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(dir) {
+            if let Err(e) = dir.sync_all() {
+                tracing::warn!("Could not fsync {:?}: {}", path.parent(), e);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_state_manager_async_lifecycle() {
-        let temp_dir = std::env::temp_dir().join(format!("pyn_state_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_dir);
-        let state_file = temp_dir.join("state.json");
+    fn temp_state_file(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pyn_state_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("state.json")
+    }
 
-        let manager = StateManager::new(Some(state_file.clone()));
+    #[tokio::test]
+    async fn persists_and_reloads() {
+        let file = temp_state_file("persist");
+        let manager = StateManager::new(Some(file.clone()));
         assert_eq!(manager.get_target_state("app").await, TargetState::Stopped);
 
         manager.set_target_state("app", TargetState::Running).await;
-        assert_eq!(manager.get_target_state("app").await, TargetState::Running);
+        manager
+            .update_runtime_info("app", RuntimeRecord { pid: Some(1234), pid_start_time: Some(99), internal_port: Some(19001), container_id: None })
+            .await;
 
-        manager.update_runtime_info("app", Some(1234), Some(19001), Some("cid-abc".to_string())).await;
-        let read = manager.read_unlocked();
-        let app = read.get("app").unwrap();
+        let reloaded = StateManager::new(Some(file.clone()));
+        let snapshot = reloaded.snapshot().await;
+        let app = snapshot.get("app").unwrap();
+        assert_eq!(app.target_state, TargetState::Running);
         assert_eq!(app.pid, Some(1234));
-        assert_eq!(app.internal_port, Some(19001));
-        assert_eq!(app.container_id.as_deref(), Some("cid-abc"));
+        assert_eq!(app.pid_start_time, Some(99));
 
-        manager.remove_project("app").await;
-        assert_eq!(manager.get_target_state("app").await, TargetState::Stopped);
+        reloaded.remove_project("app").await;
+        assert_eq!(StateManager::new(Some(file.clone())).get_target_state("app").await, TargetState::Stopped);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+    #[tokio::test]
+    async fn corrupt_file_is_moved_aside() {
+        let file = temp_state_file("corrupt");
+        std::fs::write(&file, "{not json").unwrap();
+        let manager = StateManager::new(Some(file.clone()));
+        assert!(manager.snapshot().await.is_empty());
+        let backups = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("corrupt-"))
+            .count();
+        assert_eq!(backups, 1);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 }

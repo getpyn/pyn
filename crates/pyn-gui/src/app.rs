@@ -1,17 +1,36 @@
 use egui::{Align, Color32, Layout, RichText, Vec2};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use pyn_core::{get_default_config_path, get_or_create_auth_token, ProjectConfig, PynConfig};
 use pyn_ipc::ipc_call;
 use pyn_process::ProjectStatusDto;
 use serde_json::json;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
+enum GuiAction {
+    Trigger { endpoint: String, project: String },
+    PollStatus,
+    AddAndStart { config: Box<ProjectConfig> },
+}
+
+enum GuiEvent {
+    StatusUpdate {
+        connected: bool,
+        projects: Vec<ProjectStatusDto>,
+    },
+    AddSuccess,
+    AddError(String),
+}
+
 pub struct PynGuiApp {
-    ipc_host: String,
-    ipc_port: u16,
-    auth_token: Option<String>,
+    action_tx: Sender<GuiAction>,
+    event_rx: Receiver<GuiEvent>,
     projects: Vec<ProjectStatusDto>,
     daemon_connected: bool,
     last_poll: Instant,
+    /// Set while a status poll is queued or running, so polls never pile up when the daemon is slow.
+    poll_in_flight: Arc<AtomicBool>,
     active_health_modal: Option<ProjectStatusDto>,
     active_logs_modal: Option<(String, String)>,
     show_add_modal: bool,
@@ -52,13 +71,93 @@ impl PynGuiApp {
             cc.egui_ctx.load_texture("pyn_logo_white", egui::ColorImage::example(), Default::default())
         };
 
+        let (action_tx, action_rx) = std::sync::mpsc::channel::<GuiAction>();
+        let poll_in_flight = Arc::new(AtomicBool::new(false));
+        let worker_in_flight = Arc::clone(&poll_in_flight);
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
+
+        let bg_host = cfg.ipc_host;
+        let bg_port = cfg.ipc_port;
+        let bg_token = token;
+
+        // Dedicated background worker: prevents any network or IPC delays from stalling egui frame rendering
+        std::thread::spawn(move || {
+            while let Ok(action) = action_rx.recv() {
+                match action {
+                    GuiAction::PollStatus => {
+                        let res = ipc_call(&bg_host, bg_port, "GET", "/status", bg_token.as_deref(), None, 2);
+                        let (connected, projects) = match res {
+                            Ok(val) => {
+                                let projs = val
+                                    .get("projects")
+                                    .and_then(|p| p.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|item| serde_json::from_value::<ProjectStatusDto>(item.clone()).ok())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                (true, projs)
+                            }
+                            Err(_) => (false, Vec::new()),
+                        };
+                        let _ = event_tx.send(GuiEvent::StatusUpdate { connected, projects });
+                        worker_in_flight.store(false, Ordering::SeqCst);
+                    }
+                    GuiAction::Trigger { endpoint, project } => {
+                        let body = json!({ "project": project });
+                        let _ = ipc_call(&bg_host, bg_port, "POST", &endpoint, bg_token.as_deref(), Some(&body), 15);
+                        // Refresh status immediately after action
+                        if let Ok(val) = ipc_call(&bg_host, bg_port, "GET", "/status", bg_token.as_deref(), None, 2) {
+                            let projs = val
+                                .get("projects")
+                                .and_then(|p| p.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|item| serde_json::from_value::<ProjectStatusDto>(item.clone()).ok())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let _ = event_tx.send(GuiEvent::StatusUpdate { connected: true, projects: projs });
+                        }
+                    }
+                    GuiAction::AddAndStart { config } => {
+                        let name = config.name.clone();
+                        let body = serde_json::to_value(&config).unwrap_or(serde_json::Value::Null);
+                        match ipc_call(&bg_host, bg_port, "POST", "/add_project", bg_token.as_deref(), Some(&body), 5) {
+                            Ok(_) => {
+                                let start_body = json!({ "project": name });
+                                let _ = ipc_call(&bg_host, bg_port, "POST", "/start", bg_token.as_deref(), Some(&start_body), 15);
+                                let _ = event_tx.send(GuiEvent::AddSuccess);
+                                if let Ok(val) = ipc_call(&bg_host, bg_port, "GET", "/status", bg_token.as_deref(), None, 2) {
+                                    let projs = val
+                                        .get("projects")
+                                        .and_then(|p| p.as_array())
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|item| serde_json::from_value::<ProjectStatusDto>(item.clone()).ok())
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let _ = event_tx.send(GuiEvent::StatusUpdate { connected: true, projects: projs });
+                                }
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(GuiEvent::AddError(e));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
         let mut app = Self {
-            ipc_host: cfg.ipc_host,
-            ipc_port: cfg.ipc_port,
-            auth_token: token,
+            action_tx,
+            event_rx,
             projects: Vec::new(),
             daemon_connected: false,
             last_poll: Instant::now() - Duration::from_secs(10), // poll immediately
+            poll_in_flight,
             active_health_modal: None,
             active_logs_modal: None,
             show_add_modal: false,
@@ -77,43 +176,13 @@ impl PynGuiApp {
     }
 
     fn poll_status(&mut self) {
-        match ipc_call(
-            &self.ipc_host,
-            self.ipc_port,
-            "GET",
-            "/status",
-            self.auth_token.as_deref(),
-            None,
-            2,
-        ) {
-            Ok(val) => {
-                self.daemon_connected = true;
-                if let Some(arr) = val.get("projects").and_then(|p| p.as_array()) {
-                    self.projects = arr
-                        .iter()
-                        .filter_map(|item| serde_json::from_value::<ProjectStatusDto>(item.clone()).ok())
-                        .collect();
-                }
-            }
-            Err(_) => {
-                self.daemon_connected = false;
-            }
-        }
         self.last_poll = Instant::now();
-    }
-
-    fn trigger_action(&mut self, endpoint: &str, project_name: &str) {
-        let body = json!({ "project": project_name });
-        let _ = ipc_call(
-            &self.ipc_host,
-            self.ipc_port,
-            "POST",
-            endpoint,
-            self.auth_token.as_deref(),
-            Some(&body),
-            15,
-        );
-        self.poll_status();
+        if self.poll_in_flight.swap(true, Ordering::SeqCst) {
+            return; // previous poll still running
+        }
+        if self.action_tx.send(GuiAction::PollStatus).is_err() {
+            self.poll_in_flight.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -124,6 +193,24 @@ fn paint_status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
 
 impl eframe::App for PynGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Drain incoming background events (non-blocking)
+        while let Ok(event) = self.event_rx.try_recv() {
+            match event {
+                GuiEvent::StatusUpdate { connected, projects } => {
+                    self.daemon_connected = connected;
+                    self.projects = projects;
+                }
+                GuiEvent::AddSuccess => {
+                    self.show_add_modal = false;
+                    self.form_name.clear();
+                    self.form_error = None;
+                }
+                GuiEvent::AddError(err) => {
+                    self.form_error = Some(err);
+                }
+            }
+        }
+
         // Auto-poll every 1.5s
         if self.last_poll.elapsed() > Duration::from_millis(1500) {
             self.poll_status();
@@ -183,6 +270,7 @@ impl eframe::App for PynGuiApp {
                         ui.label(RichText::new("Click '+ Add Project' or run 'pyn start' inside a project repository").color(Color32::from_rgb(110, 118, 129)).size(13.0));
                     });
                 } else {
+                    let action_tx = self.action_tx.clone();
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         render_project_table(
                             ui,
@@ -190,11 +278,10 @@ impl eframe::App for PynGuiApp {
                             &mut self.active_health_modal,
                             &mut self.active_logs_modal,
                             |endpoint, name| {
-                                let body = json!({ "project": name });
-                                let cfg_path = get_default_config_path();
-                                let cfg = PynConfig::load_from_file(cfg_path).unwrap_or_default();
-                                let token = get_or_create_auth_token().ok();
-                                let _ = ipc_call(&cfg.ipc_host, cfg.ipc_port, "POST", endpoint, token.as_deref(), Some(&body), 15);
+                                let _ = action_tx.send(GuiAction::Trigger {
+                                    endpoint: endpoint.to_string(),
+                                    project: name.to_string(),
+                                });
                             },
                         );
                     });
@@ -292,9 +379,9 @@ impl eframe::App for PynGuiApp {
         }
 
         // Logs Modal
-        if let Some((proj_name, content)) = self.active_logs_modal.clone() {
+        if let Some((proj_name, content)) = self.active_logs_modal.as_ref() {
             let mut close = false;
-            let mut refreshed = None;
+            let mut refresh = false;
             egui::Window::new(format!("Logs: {}", proj_name))
                 .collapsible(false)
                 .resizable(true)
@@ -304,8 +391,7 @@ impl eframe::App for PynGuiApp {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui.button("Refresh").clicked() {
-                            let log_path = pyn_core::get_default_log_dir().join(format!("{}.log", proj_name));
-                            refreshed = Some(std::fs::read_to_string(&log_path).unwrap_or_else(|_| "No logs recorded yet.".to_string()));
+                            refresh = true;
                         }
                         if ui.button("Close").clicked() {
                             close = true;
@@ -322,11 +408,14 @@ impl eframe::App for PynGuiApp {
                         );
                     });
                 });
+            let refreshed = refresh.then(|| load_log_tail(proj_name));
 
             if close {
                 self.active_logs_modal = None;
             } else if let Some(new_c) = refreshed {
-                self.active_logs_modal = Some((proj_name, new_c));
+                if let Some(modal) = self.active_logs_modal.as_mut() {
+                    modal.1 = new_c;
+                }
             }
         }
 
@@ -443,59 +532,26 @@ impl eframe::App for PynGuiApp {
                             .min_size(Vec2::new(100.0, 28.0));
 
                             if ui.add(save_btn).clicked() {
-                                let port_num = self.form_port.parse::<u16>().unwrap_or(3000);
-                                let cfg = ProjectConfig {
-                                    name: self.form_name.clone(),
-                                    cwd: self.form_cwd.clone(),
-                                    cmd: if self.form_is_docker { None } else { Some(self.form_cmd.clone()) },
-                                    port: Some(port_num),
-                                    runtime: if self.form_is_docker { Some("docker".to_string()) } else { None },
-                                    graceful_restart: true,
-                                    restart_on_crash: true,
-                                    restart_backoff_seconds: 5,
-                                    restart_backoff_factor: 2.0,
-                                    max_restarts: 3,
-                                    health_check: self.form_health.clone(),
-                                    health_check_type: pyn_core::HealthCheckType::Http,
-                                    startup_timeout: 45,
-                                    drain_timeout: 10,
-                                    log_file: None,
-                                    env: std::collections::HashMap::new(),
-                                    env_file: None,
-                                    pre_start: None,
-                                    post_start: None,
-                                    max_log_mb: 20,
-                                    log_backups: 5,
-                                    kill_orphans_on_start: true,
-                                    max_memory_mb: None,
-                                    warning_threshold: 0.8,
-                                    restart_threshold: 0.9,
-                                    kill_threshold: 1.0,
-                                    image: if self.form_is_docker { Some(self.form_cmd.clone()) } else { None },
-                                    container_port: None,
-                                };
+                                let name = self.form_name.trim().to_string();
+                                if !pyn_core::is_valid_project_name(&name) {
+                                    self.form_error = Some("Project name must be alphanumeric, underscores, or hyphens (1-100 chars, no path characters)".to_string());
+                                } else {
+                                    let port_num = self.form_port.parse::<u16>().unwrap_or(3000);
+                                    let cfg = ProjectConfig {
+                                        name,
+                                        cwd: self.form_cwd.clone(),
+                                        cmd: if self.form_is_docker { None } else { Some(self.form_cmd.clone()) },
+                                        port: Some(port_num),
+                                        runtime: if self.form_is_docker { Some("docker".to_string()) } else { None },
+                                        health_check: self.form_health.clone(),
+                                        health_check_type: pyn_core::HealthCheckType::Http,
+                                        startup_timeout: 45,
+                                        drain_timeout: 10,
+                                        image: if self.form_is_docker { Some(self.form_cmd.clone()) } else { None },
+                                        ..ProjectConfig::default()
+                                    };
 
-                                let body = serde_json::to_value(&cfg).unwrap();
-                                let res = ipc_call(
-                                    &self.ipc_host,
-                                    self.ipc_port,
-                                    "POST",
-                                    "/add_project",
-                                    self.auth_token.as_deref(),
-                                    Some(&body),
-                                    5,
-                                );
-
-                                match res {
-                                    Ok(_) => {
-                                        let name = self.form_name.clone();
-                                        self.trigger_action("/start", &name);
-                                        self.show_add_modal = false;
-                                        self.form_name.clear();
-                                    }
-                                    Err(e) => {
-                                        self.form_error = Some(e);
-                                    }
+                                    let _ = self.action_tx.send(GuiAction::AddAndStart { config: Box::new(cfg) });
                                 }
                             }
 
@@ -621,13 +677,22 @@ fn render_project_table<F>(
                     // Logs Button (Inspect stdout/stderr)
                     let log_btn = egui::Button::new(RichText::new("Logs").color(Color32::from_rgb(201, 209, 217)));
                     if ui.add(log_btn).clicked() {
-                        let log_path = pyn_core::get_default_log_dir().join(format!("{}.log", proj.name));
-                        let content = std::fs::read_to_string(&log_path).unwrap_or_else(|_| "No logs recorded yet.".to_string());
-                        *active_logs_modal = Some((proj.name.clone(), content));
+                        *active_logs_modal = Some((proj.name.clone(), load_log_tail(&proj.name)));
                     }
                 });
 
                 ui.end_row();
             }
         });
+}
+
+/// Last lines of a project's log (never the whole file, which can be large).
+fn load_log_tail(project: &str) -> String {
+    const LINES: usize = 2000;
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    match pyn_core::tail_lines(&pyn_core::get_project_log_path(project), LINES, MAX_BYTES) {
+        Ok(text) if !text.is_empty() => text,
+        Ok(_) => "No logs recorded yet.".to_string(),
+        Err(_) => "No logs recorded yet.".to_string(),
+    }
 }

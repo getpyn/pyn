@@ -1,167 +1,294 @@
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::process::{Child, Command};
-use tracing::info;
+use tokio::sync::watch;
+use tracing::{error, info, warn};
 
-use pyn_core::ProjectConfig;
+use pyn_core::{PortLease, ProjectConfig, SharedLog};
 
 #[cfg(windows)]
-use crate::windows_job::job::JobObject;
+use crate::windows_job::job::{resume_process, JobObject};
+#[cfg(windows)]
+use std::sync::Arc;
 
+/// How long a killed tree may take to disappear before we report it.
+const KILL_WAIT: Duration = Duration::from_secs(10);
+
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Unique id for every started instance (process or container). The supervisor compares ids to tell
+/// "the current instance crashed" apart from "an instance we replaced or stopped on purpose exited".
+pub fn next_instance_id() -> u64 {
+    NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A running app process and its whole process tree.
+///
+/// The `Child` is owned by a waiter task that publishes the exit on a watch channel, so the exit is
+/// observed exactly once (by tokio) and any number of tasks can wait for it.
+/// Dropping a `RunningProcess` whose process is still alive kills the tree: an instance can never leak.
 pub struct RunningProcess {
+    pub id: u64,
     pub name: String,
     pub pid: u32,
-    pub internal_port: u16,
-    pub child: Child,
+    /// Identifies this exact process across daemon restarts (see `proc_table::start_marker`).
+    pub pid_start_time: Option<u64>,
+    port: Option<PortLease>,
+    exit_rx: watch::Receiver<bool>,
     #[cfg(windows)]
-    _job: Option<JobObject>,
+    job: Arc<JobObject>,
+}
+
+/// A spawned child with its OS containment.
+struct Contained {
+    child: Child,
+    pid: u32,
+    #[cfg(windows)]
+    job: Arc<JobObject>,
 }
 
 impl RunningProcess {
-    pub async fn spawn(
-        config: &ProjectConfig,
-        internal_port: u16,
-    ) -> Result<Self, std::io::Error> {
-        // 1. Run pre_start hook if configured
-        if let Some(pre_cmd) = &config.pre_start {
-            info!("[{}] Running pre_start hook: {}", config.name, pre_cmd);
-            let status = run_shell_command(pre_cmd, &config.cwd, &config.env).await?;
-            if !status.success() {
-                return Err(std::io::Error::other(format!(
-                    "pre_start hook failed with exit status {:?}",
-                    status.code()
-                )));
-            }
-        }
-
-        // 2. Prepare log file
-        let (stdout_stdio, stderr_stdio) = if let Some(log_path) = &config.log_file {
-            if let Some(parent) = log_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_path)?;
-            let file_clone = file.try_clone()?;
-            (Stdio::from(file), Stdio::from(file_clone))
-        } else {
-            (Stdio::null(), Stdio::null())
+    pub async fn spawn(config: &ProjectConfig, port: Option<PortLease>, log: SharedLog) -> std::io::Result<Self> {
+        let cmd_str = config
+            .cmd
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no 'cmd' configured"))?;
+        let internal_port = port.as_ref().map(PortLease::port);
+        let enriched = match internal_port {
+            Some(p) => cmd_str.replace("{port}", &p.to_string()),
+            None => cmd_str.to_string(),
         };
 
-        // 3. Command enrichment
-        let cmd_str = config.cmd.clone().unwrap_or_else(|| "echo No command specified".to_string());
-        let enriched_cmd = cmd_str.replace("{port}", &internal_port.to_string());
-
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("cmd.exe");
-            c.args(["/C", &enriched_cmd]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", &enriched_cmd]);
-            #[cfg(unix)]
-            c.process_group(0); // Dedicated process group
-            c
-        };
-
-        cmd.current_dir(&config.cwd);
-        cmd.stdout(stdout_stdio);
-        cmd.stderr(stderr_stdio);
-
-        // Environment variables
-        for (k, v) in &config.env {
-            cmd.env(k, v);
+        let mut env = config.resolved_env();
+        if let Some(p) = internal_port {
+            env.insert("PORT".to_string(), p.to_string());
         }
-        cmd.env("PORT", internal_port.to_string());
 
-        // 4. Spawn child process
-        let child = cmd.spawn()?;
-        let pid = child.id().unwrap_or(0);
-        info!("[{}] Spawned process (PID: {}, Port: {})", config.name, pid, internal_port);
+        let max_job_bytes = config
+            .max_memory_mb
+            .filter(|_| config.hard_memory_limit)
+            .map(|mb| (mb * 1024.0 * 1024.0) as usize);
+        let Contained { mut child, pid, #[cfg(windows)] job } =
+            spawn_contained(&enriched, &config.cwd, &env, max_job_bytes)?;
 
-        // 5. Windows Job Object containment
+        let pid_start_time = crate::proc_table::start_marker(pid);
+        info!("[{}] Spawned process (PID: {}, Port: {:?})", config.name, pid, internal_port);
+        log.lock().await.note(&format!("started (pid {}, port {:?})", pid, internal_port)).await;
+
+        if let Some(out) = child.stdout.take() {
+            tokio::spawn(pyn_core::logs::pump(out, log.clone()));
+        }
+        if let Some(err) = child.stderr.take() {
+            tokio::spawn(pyn_core::logs::pump(err, log.clone()));
+        }
+
+        let (exit_tx, exit_rx) = watch::channel(false);
+        let name = config.name.clone();
         #[cfg(windows)]
-        let job = {
-            let max_bytes = config.max_memory_mb
-                .filter(|&m| m > 0.0)
-                .map(|m| (m * 1024.0 * 1024.0) as usize);
-            if let Some(job) = JobObject::new(max_bytes) {
-                if let Some(handle) = child.raw_handle() {
-                    job.assign_process(handle);
-                }
-                Some(job)
-            } else {
-                None
+        let job_for_waiter = Arc::clone(&job);
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            // The leader is gone: sweep whatever is left of its tree (orphaned workers, helpers).
+            #[cfg(unix)]
+            {
+                crate::unix_proc::signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+                crate::unix_proc::untrack_child(pid);
             }
-        };
+            #[cfg(windows)]
+            job_for_waiter.terminate();
+            let description = match &status {
+                Ok(s) => format!("exited ({})", s),
+                Err(e) => format!("exit status unavailable: {}", e),
+            };
+            info!("[{}] Process {} {}", name, pid, description);
+            log.lock().await.note(&format!("pid {} {}", pid, description)).await;
+            let _ = exit_tx.send(true);
+        });
 
         Ok(Self {
+            id: next_instance_id(),
             name: config.name.clone(),
             pid,
-            internal_port,
-            child,
+            pid_start_time,
+            port,
+            exit_rx,
             #[cfg(windows)]
-            _job: job,
+            job,
         })
     }
 
-    pub async fn terminate(&mut self, drain_secs: u64) {
-        info!("[{}] Terminating process (PID: {}, drain: {}s)...", self.name, self.pid, drain_secs);
+    pub fn internal_port(&self) -> Option<u16> {
+        self.port.as_ref().map(PortLease::port)
+    }
 
-        #[cfg(windows)]
-        {
-            if drain_secs > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(drain_secs)).await;
-            }
-            // On Windows, Job Object or kill will terminate process tree
-            let _ = self.child.kill().await;
+    pub fn has_exited(&self) -> bool {
+        *self.exit_rx.borrow()
+    }
+
+    pub async fn wait_exit(&self) {
+        let mut rx = self.exit_rx.clone();
+        let _ = rx.wait_for(|exited| *exited).await;
+    }
+
+    /// Immediately kills the whole tree (SIGKILL to the process group / TerminateJobObject).
+    pub fn kill_tree(&self) {
+        if self.has_exited() {
+            return;
         }
+        #[cfg(unix)]
+        crate::unix_proc::signal_group(self.pid, nix::sys::signal::Signal::SIGKILL);
+        #[cfg(windows)]
+        self.job.terminate();
+    }
+
+    /// Graceful stop: SIGTERM to the group, up to `stop_timeout` seconds, then kill the tree.
+    /// Windows has no graceful signal for windowless console apps, so the tree is ended directly
+    /// (traffic has already been drained by the caller).
+    pub async fn terminate(&self, stop_timeout: u64) {
+        if self.has_exited() {
+            return;
+        }
+        info!("[{}] Stopping process {} (stop timeout {}s)", self.name, self.pid, stop_timeout);
 
         #[cfg(unix)]
         {
-            use crate::unix_subreaper::subreaper::kill_process_group;
-            kill_process_group(self.pid, false); // SIGTERM
+            crate::unix_proc::signal_group(self.pid, nix::sys::signal::Signal::SIGTERM);
+            if tokio::time::timeout(Duration::from_secs(stop_timeout), self.wait_exit()).await.is_ok() {
+                return;
+            }
+            warn!("[{}] Process {} ignored SIGTERM for {}s, killing its process group", self.name, self.pid, stop_timeout);
+        }
+        #[cfg(windows)]
+        let _ = stop_timeout;
 
-            let drain = tokio::time::sleep(std::time::Duration::from_secs(drain_secs));
-            tokio::select! {
-                _ = self.child.wait() => {
-                    info!("[{}] Process exited gracefully", self.name);
-                    return;
-                }
-                _ = drain => {
-                    warn!("[{}] Drain timeout {}s expired, sending SIGKILL", self.name, drain_secs);
-                    kill_process_group(self.pid, true);
-                    let _ = self.child.wait().await;
-                }
+        self.kill_tree();
+        if tokio::time::timeout(KILL_WAIT, self.wait_exit()).await.is_err() {
+            error!("[{}] Process {} still running {}s after kill", self.name, self.pid, KILL_WAIT.as_secs());
+        }
+    }
+}
+
+impl Drop for RunningProcess {
+    fn drop(&mut self) {
+        // Safety net: every code path should terminate first, but a dropped live instance must not leak.
+        if !self.has_exited() {
+            warn!("[{}] Instance {} dropped while running; killing its process tree", self.name, self.pid);
+            self.kill_tree();
+        }
+    }
+}
+
+/// Runs `cmd` through the platform shell in its own process group (Unix) or Job Object (Windows),
+/// with stdout/stderr piped and stdin closed.
+fn spawn_contained(
+    cmd: &str,
+    cwd: &str,
+    env: &HashMap<String, String>,
+    #[allow(unused_variables)] max_job_bytes: Option<usize>,
+) -> std::io::Result<Contained> {
+    #[cfg(unix)]
+    let mut command = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c.process_group(0);
+        c
+    };
+    #[cfg(windows)]
+    let mut command = {
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        let mut c = Command::new("cmd.exe");
+        // /S + one quoted string: cmd strips exactly the outer quotes, so the command is passed verbatim.
+        c.args(["/S", "/C"]).raw_arg(format!("\"{}\"", cmd));
+        c.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        c
+    };
+
+    if !cwd.is_empty() {
+        command.current_dir(cwd);
+    }
+    command
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // If the waiter task is ever dropped (runtime shutdown), the direct child is killed with it.
+        .kill_on_drop(true);
+
+    let child = command.spawn()?;
+    let pid = child.id().ok_or_else(|| std::io::Error::other("spawned process has no pid"))?;
+
+    #[cfg(unix)]
+    {
+        crate::unix_proc::track_child(pid);
+        Ok(Contained { child, pid })
+    }
+
+    #[cfg(windows)]
+    {
+        let mut child = child;
+        let contain = |child: &Child| -> std::io::Result<Arc<JobObject>> {
+            let job = JobObject::new(max_job_bytes)?;
+            let handle = child.raw_handle().ok_or_else(|| std::io::Error::other("no process handle"))?;
+            job.assign(handle)?;
+            resume_process(pid)?;
+            Ok(Arc::new(job))
+        };
+        match contain(&child) {
+            Ok(job) => Ok(Contained { child, pid, job }),
+            Err(e) => {
+                // Never leave a suspended, uncontained process behind.
+                let _ = child.start_kill();
+                Err(std::io::Error::other(format!("could not contain process {} in a Job Object: {}", pid, e)))
             }
         }
     }
 }
 
-pub(crate) async fn run_shell_command(
-    cmd_str: &str,
-    cwd: &str,
-    env: &HashMap<String, String>,
-) -> std::io::Result<std::process::ExitStatus> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd.exe");
-        c.args(["/C", cmd_str]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd_str]);
-        c
+/// Runs a lifecycle hook (`pre_start` / `post_start`) with the project's environment, writing its
+/// output to the project log. The whole hook tree is killed when it exceeds `hook_timeout`.
+pub async fn run_hook(kind: &str, cmd: &str, config: &ProjectConfig, log: &SharedLog) -> Result<(), String> {
+    info!("[{}] Running {} hook: {}", config.name, kind, cmd);
+    log.lock().await.note(&format!("{} hook: {}", kind, cmd)).await;
+
+    let env = config.resolved_env();
+    let Contained { mut child, pid, #[cfg(windows)] job } =
+        spawn_contained(cmd, &config.cwd, &env, None).map_err(|e| format!("{} hook could not start: {}", kind, e))?;
+
+    let out = child.stdout.take().map(|o| tokio::spawn(pyn_core::logs::pump(o, log.clone())));
+    let err = child.stderr.take().map(|e| tokio::spawn(pyn_core::logs::pump(e, log.clone())));
+
+    let timeout = Duration::from_secs(config.hook_timeout.max(1));
+    let result = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(format!("{} hook failed ({})", kind, status)),
+        Ok(Err(e)) => Err(format!("{} hook: could not read exit status: {}", kind, e)),
+        Err(_) => Err(format!("{} hook timed out after {}s and was killed", kind, timeout.as_secs())),
     };
 
-    if !cwd.is_empty() && Path::new(cwd).exists() {
-        cmd.current_dir(cwd);
+    // Whatever happened, nothing the hook started may outlive it.
+    #[cfg(unix)]
+    {
+        crate::unix_proc::signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+        let _ = child.wait().await;
+        crate::unix_proc::untrack_child(pid);
     }
-    for (k, v) in env {
-        cmd.env(k, v);
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        job.terminate();
+        let _ = child.wait().await;
+    }
+    for task in [out, err].into_iter().flatten() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
 
-    cmd.status().await
+    let summary = match &result {
+        Ok(()) => format!("{} hook finished", kind),
+        Err(e) => e.clone(),
+    };
+    log.lock().await.note(&summary).await;
+    result
 }

@@ -1,40 +1,191 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
-use tokio::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 
 use pyn_core::{
-    wait_for_health, PortAllocator, ProjectConfig, PynConfig, StateManager, TargetState,
+    get_project_log_path, probe_endpoint, wait_for_health, HealthCheckType, HealthTarget, PortAllocator, ProjectConfig,
+    PynConfig, RotatingLog, RuntimeRecord, SharedLog, StateManager, TargetState,
 };
 use pyn_proxy::ProxyManager;
 
 use crate::docker::RunningContainer;
-use crate::runner::RunningProcess;
+use crate::proc_table::ProcTable;
+use crate::runner::{run_hook, RunningProcess};
 
+const GUARDIAN_INTERVAL: Duration = Duration::from_secs(5);
+const LIVENESS_INTERVAL: Duration = Duration::from_secs(15);
+/// After a memory-triggered hot-swap, the guardian waits this long before swapping again.
+const MEMORY_SWAP_COOLDOWN: Duration = Duration::from_secs(300);
+const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+/// A project without a port (worker) counts as started once its process has stayed up this long.
+const WORKER_STARTUP_GRACE: Duration = Duration::from_secs(3);
+/// A hot-swap runs two copies at once; only swap when free RAM covers the new copy with this margin.
+const SWAP_MEMORY_MARGIN: f64 = 1.1;
+
+/// One running instance of a project: a process tree or a container.
 pub enum ProjectInstance {
-    Process(Box<RunningProcess>),
+    Process(RunningProcess),
     Container(RunningContainer),
 }
 
-pub struct ManagedProject {
-    pub config: ProjectConfig,
-    pub instance: Option<ProjectInstance>,
-    pub internal_port: Option<u16>,
-    pub started_at: Option<Instant>,
-    pub restart_count: u32,
-    pub last_memory_mb: Option<f64>,
-    pub last_health_latency_ms: Option<f64>,
-    pub last_health_status: Option<String>,
+impl ProjectInstance {
+    pub fn id(&self) -> u64 {
+        match self {
+            Self::Process(p) => p.id,
+            Self::Container(c) => c.id,
+        }
+    }
+
+    pub fn internal_port(&self) -> Option<u16> {
+        match self {
+            Self::Process(p) => p.internal_port(),
+            Self::Container(c) => c.internal_port(),
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Process(p) => Some(p.pid),
+            Self::Container(_) => None,
+        }
+    }
+
+    pub fn container_id(&self) -> Option<String> {
+        match self {
+            Self::Process(_) => None,
+            Self::Container(c) => Some(c.container_id.clone()),
+        }
+    }
+
+    fn record(&self) -> RuntimeRecord {
+        match self {
+            Self::Process(p) => RuntimeRecord {
+                pid: Some(p.pid),
+                pid_start_time: p.pid_start_time,
+                internal_port: p.internal_port(),
+                container_id: None,
+            },
+            Self::Container(c) => RuntimeRecord {
+                pid: None,
+                pid_start_time: None,
+                internal_port: c.internal_port(),
+                container_id: Some(c.container_id.clone()),
+            },
+        }
+    }
+
+    pub fn has_exited(&self) -> bool {
+        match self {
+            Self::Process(p) => p.has_exited(),
+            Self::Container(c) => c.has_exited(),
+        }
+    }
+
+    pub async fn wait_exit(&self) {
+        match self {
+            Self::Process(p) => p.wait_exit().await,
+            Self::Container(c) => c.wait_exit().await,
+        }
+    }
+
+    pub fn kill_tree(&self) {
+        match self {
+            Self::Process(p) => p.kill_tree(),
+            Self::Container(c) => c.kill_tree(),
+        }
+    }
+
+    pub async fn terminate(&self, stop_timeout: u64) {
+        match self {
+            Self::Process(p) => p.terminate(stop_timeout).await,
+            Self::Container(c) => c.terminate(stop_timeout).await,
+        }
+    }
+}
+
+/// Live state of one project. Guarded by a std mutex that is never held across an `.await`
+/// (the compiler enforces this for spawned tasks), so reads never wait for a slow operation.
+struct Runtime {
+    config: ProjectConfig,
+    log: SharedLog,
+    instance: Option<Arc<ProjectInstance>>,
+    started_at: Option<Instant>,
+    /// Successful restarts (hot-swaps and hard restarts), for display.
+    restart_count: u32,
+    /// Consecutive crash restarts; reset when an instance stays up for `min_uptime`.
+    crash_count: u32,
+    last_memory_mb: Option<f64>,
+    last_health_latency_ms: Option<f64>,
+    last_health_status: Option<String>,
+    health_failures: u32,
+    last_error: Option<String>,
+    memory_swap_after: Option<Instant>,
+    memory_warned_at: Option<Instant>,
+}
+
+impl Runtime {
+    fn new(config: ProjectConfig) -> Self {
+        Self {
+            log: open_log(&config),
+            config,
+            instance: None,
+            started_at: None,
+            restart_count: 0,
+            crash_count: 0,
+            last_memory_mb: None,
+            last_health_latency_ms: None,
+            last_health_status: None,
+            health_failures: 0,
+            last_error: None,
+            memory_swap_after: None,
+            memory_warned_at: None,
+        }
+    }
+
+    fn running(&self) -> Option<&Arc<ProjectInstance>> {
+        self.instance.as_ref().filter(|i| !i.has_exited())
+    }
+}
+
+fn open_log(config: &ProjectConfig) -> SharedLog {
+    let path = config.log_file.clone().unwrap_or_else(|| get_project_log_path(&config.name));
+    RotatingLog::shared(path, config.max_log_mb, config.log_backups)
+}
+
+struct Slot {
+    /// Serialises start/stop/restart/remove of this project. Other projects are never blocked.
+    ops: AsyncMutex<()>,
+    rt: StdMutex<Runtime>,
+}
+
+impl Slot {
+    fn rt(&self) -> MutexGuard<'_, Runtime> {
+        self.rt.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+enum MemoryAction {
+    None,
+    Warn(String),
+    Swap,
+    Kill,
 }
 
 pub struct Supervisor {
-    #[allow(dead_code)]
-    config: PynConfig,
-    projects: Arc<Mutex<HashMap<String, ManagedProject>>>,
+    log_dir: PathBuf,
+    projects: RwLock<HashMap<String, Arc<Slot>>>,
     port_allocator: PortAllocator,
     proxy_manager: Arc<ProxyManager>,
     state_manager: Arc<StateManager>,
+    /// Cancelled when the daemon shuts down: stops every background loop and pending restart.
+    shutdown: CancellationToken,
+    /// Background work (watchers, drains, hooks, recovery) awaited during shutdown.
+    tasks: TaskTracker,
 }
 
 impl Supervisor {
@@ -45,698 +196,796 @@ impl Supervisor {
         state_manager: Arc<StateManager>,
     ) -> Self {
         let mut map = HashMap::new();
-        for (name, p_cfg) in &config.projects {
-            map.insert(
-                name.clone(),
-                ManagedProject {
-                    config: p_cfg.clone(),
-                    instance: None,
-                    internal_port: None,
-                    started_at: None,
-                    restart_count: 0,
-                    last_memory_mb: None,
-                    last_health_latency_ms: None,
-                    last_health_status: None,
-                },
-            );
+        for (name, p_cfg) in config.projects {
+            if let Some(port) = p_cfg.port.filter(|_| p_cfg.proxy) {
+                port_allocator.exclude(port);
+            }
+            map.insert(name, Arc::new(Slot { ops: AsyncMutex::new(()), rt: StdMutex::new(Runtime::new(p_cfg)) }));
         }
-
         Self {
-            config,
-            projects: Arc::new(Mutex::new(map)),
+            log_dir: config.log_dir,
+            projects: RwLock::new(map),
             port_allocator,
             proxy_manager,
             state_manager,
+            shutdown: CancellationToken::new(),
+            tasks: TaskTracker::new(),
         }
     }
+
+    fn slot_opt(&self, name: &str) -> Option<Arc<Slot>> {
+        self.projects.read().unwrap_or_else(|p| p.into_inner()).get(name).cloned()
+    }
+
+    fn slot(&self, name: &str) -> Result<Arc<Slot>, String> {
+        self.slot_opt(name).ok_or_else(|| format!("Project '{}' not found", name))
+    }
+
+    fn all_slots(&self) -> Vec<(String, Arc<Slot>)> {
+        let map = self.projects.read().unwrap_or_else(|p| p.into_inner());
+        let mut slots: Vec<_> = map.iter().map(|(n, s)| (n.clone(), Arc::clone(s))).collect();
+        slots.sort_by(|a, b| a.0.cmp(&b.0));
+        slots
+    }
+
+    fn running_instances(&self) -> Vec<(String, Arc<Slot>, Arc<ProjectInstance>)> {
+        self.all_slots()
+            .into_iter()
+            .filter_map(|(name, slot)| {
+                let instance = slot.rt().running().cloned();
+                instance.map(|i| (name, slot, i))
+            })
+            .collect()
+    }
+
+    pub fn project_names(&self) -> Vec<String> {
+        self.all_slots().into_iter().map(|(n, _)| n).collect()
+    }
+
+    // ── Lifecycle ────────────────────────────────────────────────────────────
 
     pub async fn start_project(self: &Arc<Self>, name: &str) -> Result<(), String> {
-        let mut projects = self.projects.lock().await;
-        let proj = projects.get_mut(name).ok_or_else(|| format!("Project '{}' not found", name))?;
-
-        if proj.instance.is_some() {
-            info!("Project '{}' is already running", name);
-            return Ok(());
-        }
-
-        let internal_port = self
-            .port_allocator
-            .allocate()
-            .await
-            .ok_or_else(|| "No available internal ports in range".to_string())?;
-
-        let public_port = proj.config.port.unwrap_or(3000);
-
-        // Ensure reverse proxy is bound
-        if let Err(e) = self.proxy_manager.ensure_proxy(name, public_port, None).await {
-            self.port_allocator.release(internal_port);
-            return Err(format!("Failed to bind public proxy port {}: {}", public_port, e));
-        }
-
-        let is_docker = proj.config.runtime.as_deref() == Some("docker") || proj.config.image.is_some();
-
-        if is_docker {
-            let container = RunningContainer::spawn(&proj.config, internal_port, None)
-                .await
-                .map_err(|e| format!("Failed to spawn Docker container: {}", e))?;
-
-            // Wait for health check
-            let (healthy, latency_ms) = wait_for_health(
-                internal_port,
-                &proj.config.health_check_type,
-                &proj.config.health_check,
-                proj.config.startup_timeout,
-            ).await;
-
-            if !healthy {
-                container.terminate(0).await;
-                self.port_allocator.release(internal_port);
-                return Err(format!("Health check failed for project '{}'", name));
-            }
-
-            self.proxy_manager.swap_target(name, Some(internal_port)).await;
-            self.state_manager.update_runtime_info(name, None, Some(internal_port), Some(container.container_id.clone())).await;
-            self.state_manager.set_target_state(name, TargetState::Running).await;
-
-            let cid = container.container_id.clone();
-            proj.instance = Some(ProjectInstance::Container(container));
-            proj.internal_port = Some(internal_port);
-            proj.started_at = Some(Instant::now());
-            proj.last_health_latency_ms = latency_ms;
-            proj.last_health_status = Some("200 OK".to_string());
-            Self::trigger_post_start(&proj.config);
-
-            drop(projects);
-            Self::spawn_crash_watcher(Arc::clone(self), name.to_string(), None, Some(cid));
-        } else {
-            let proc = RunningProcess::spawn(&proj.config, internal_port)
-                .await
-                .map_err(|e| format!("Failed to spawn process: {}", e))?;
-
-            let (healthy, latency_ms) = wait_for_health(
-                internal_port,
-                &proj.config.health_check_type,
-                &proj.config.health_check,
-                proj.config.startup_timeout,
-            ).await;
-
-            if !healthy {
-                let mut p = proc;
-                p.terminate(0).await;
-                self.port_allocator.release(internal_port);
-                return Err(format!("Health check failed for project '{}'", name));
-            }
-
-            self.proxy_manager.swap_target(name, Some(internal_port)).await;
-            self.state_manager.update_runtime_info(name, Some(proc.pid), Some(internal_port), None).await;
-            self.state_manager.set_target_state(name, TargetState::Running).await;
-
-            let pid = proc.pid;
-            proj.instance = Some(ProjectInstance::Process(Box::new(proc)));
-            proj.internal_port = Some(internal_port);
-            proj.started_at = Some(Instant::now());
-            proj.last_health_latency_ms = latency_ms;
-            proj.last_health_status = Some("200 OK".to_string());
-            Self::trigger_post_start(&proj.config);
-
-            drop(projects);
-            Self::spawn_crash_watcher(Arc::clone(self), name.to_string(), Some(pid), None);
-        }
-
-        info!("Project '{}' started successfully on port {}", name, internal_port);
-        Ok(())
+        let slot = self.slot(name)?;
+        let _op = slot.ops.lock().await;
+        self.start_locked(name, &slot, None).await
     }
 
-    /// Zero-downtime hot-swap restart with health-gated automatic rollback
-    pub async fn restart_project(
-        self: &Arc<Self>,
-        name: &str,
-        force: bool,
-        image_override: Option<&str>,
-    ) -> Result<(), String> {
-        info!("Beginning restart for project '{}' (force: {})", name, force);
-
-        let mut projects = self.projects.lock().await;
-        let proj = projects.get_mut(name).ok_or_else(|| format!("Project '{}' not found", name))?;
-
-        if force || !proj.config.graceful_restart {
-            // Hard restart: stop then start
-            if let Some(mut inst) = proj.instance.take() {
-                match &mut inst {
-                    ProjectInstance::Process(p) => p.terminate(0).await,
-                    ProjectInstance::Container(c) => c.terminate(0).await,
-                }
-            }
-            if let Some(port) = proj.internal_port.take() {
-                self.port_allocator.release(port);
-            }
-            drop(projects);
-            return self.start_project(name).await;
-        }
-
-        // --- Graceful Hot-Swap Path ---
-        let candidate_port = self
-            .port_allocator
-            .allocate()
-            .await
-            .ok_or_else(|| "No available internal ports for candidate".to_string())?;
-
-        let is_docker = proj.config.runtime.as_deref() == Some("docker") || proj.config.image.is_some();
-
-        if is_docker {
-            let candidate_res = RunningContainer::spawn(&proj.config, candidate_port, image_override).await;
-            let candidate = match candidate_res {
-                Ok(c) => c,
-                Err(e) => {
-                    self.port_allocator.release(candidate_port);
-                    return Err(format!("Failed to spawn candidate container: {}", e));
-                }
-            };
-
-            // Health check candidate
-            let (healthy, latency_ms) = wait_for_health(
-                candidate_port,
-                &proj.config.health_check_type,
-                &proj.config.health_check,
-                proj.config.startup_timeout,
-            ).await;
-
-            if !healthy {
-                error!("Candidate container health check FAILED for project '{}'. Aborting restart; active version preserved.", name);
-                candidate.terminate(0).await;
-                self.port_allocator.release(candidate_port);
-                return Err("Candidate health check failed; rolling back to active version".to_string());
-            }
-
-            // Health PASSED: atomic proxy swap!
-            self.proxy_manager.swap_target(name, Some(candidate_port)).await;
-            self.state_manager.update_runtime_info(name, None, Some(candidate_port), Some(candidate.container_id.clone())).await;
-
-            let cid = candidate.container_id.clone();
-            // Drain and stop old instance
-            if let Some(old_inst) = proj.instance.replace(ProjectInstance::Container(candidate)) {
-                let drain_secs = proj.config.drain_timeout;
-                tokio::spawn(async move {
-                    match old_inst {
-                        ProjectInstance::Process(mut p) => p.terminate(drain_secs).await,
-                        ProjectInstance::Container(c) => c.terminate(drain_secs).await,
-                    }
-                });
-            }
-
-            if let Some(old_port) = proj.internal_port.replace(candidate_port) {
-                self.port_allocator.release(old_port);
-            }
-            if let Some(img) = image_override {
-                proj.config.image = Some(img.to_string());
-            }
-            proj.started_at = Some(Instant::now());
-            proj.restart_count += 1;
-            proj.last_health_latency_ms = latency_ms;
-            proj.last_health_status = Some("200 OK".to_string());
-            Self::trigger_post_start(&proj.config);
-
-            drop(projects);
-            Self::spawn_crash_watcher(Arc::clone(self), name.to_string(), None, Some(cid));
-        } else {
-            let candidate_res = RunningProcess::spawn(&proj.config, candidate_port).await;
-            let candidate = match candidate_res {
-                Ok(p) => p,
-                Err(e) => {
-                    self.port_allocator.release(candidate_port);
-                    return Err(format!("Failed to spawn candidate process: {}", e));
-                }
-            };
-
-            let (healthy, latency_ms) = wait_for_health(
-                candidate_port,
-                &proj.config.health_check_type,
-                &proj.config.health_check,
-                proj.config.startup_timeout,
-            ).await;
-
-            if !healthy {
-                error!("Candidate process health check FAILED for project '{}'. Aborting restart; active version preserved.", name);
-                let mut c = candidate;
-                c.terminate(0).await;
-                self.port_allocator.release(candidate_port);
-                return Err("Candidate health check failed; rolling back to active version".to_string());
-            }
-
-            // Health PASSED: atomic proxy swap!
-            self.proxy_manager.swap_target(name, Some(candidate_port)).await;
-            self.state_manager.update_runtime_info(name, Some(candidate.pid), Some(candidate_port), None).await;
-
-            let pid = candidate.pid;
-            if let Some(old_inst) = proj.instance.replace(ProjectInstance::Process(Box::new(candidate))) {
-                let drain_secs = proj.config.drain_timeout;
-                tokio::spawn(async move {
-                    match old_inst {
-                        ProjectInstance::Process(mut p) => p.terminate(drain_secs).await,
-                        ProjectInstance::Container(c) => c.terminate(drain_secs).await,
-                    }
-                });
-            }
-
-            if let Some(old_port) = proj.internal_port.replace(candidate_port) {
-                self.port_allocator.release(old_port);
-            }
-            proj.started_at = Some(Instant::now());
-            proj.restart_count += 1;
-            proj.last_health_latency_ms = latency_ms;
-            proj.last_health_status = Some("200 OK".to_string());
-            Self::trigger_post_start(&proj.config);
-
-            drop(projects);
-            Self::spawn_crash_watcher(Arc::clone(self), name.to_string(), Some(pid), None);
-        }
-
-        info!("Project '{}' restarted successfully with zero downtime!", name);
-        Ok(())
+    /// Zero-downtime hot-swap with health-gated automatic rollback (or stop + start when the project
+    /// has no proxy, `graceful_restart: false`, or `force`).
+    pub async fn restart_project(self: &Arc<Self>, name: &str, force: bool, image_override: Option<&str>) -> Result<(), String> {
+        let slot = self.slot(name)?;
+        let _op = slot.ops.lock().await;
+        self.restart_locked(name, &slot, force, image_override).await
     }
 
     pub async fn stop_project(&self, name: &str) -> Result<(), String> {
-        let mut projects = self.projects.lock().await;
-        let proj = projects.get_mut(name).ok_or_else(|| format!("Project '{}' not found", name))?;
-
-        self.proxy_manager.swap_target(name, None).await;
-
-        if let Some(mut inst) = proj.instance.take() {
-            let drain = proj.config.drain_timeout;
-            match &mut inst {
-                ProjectInstance::Process(p) => p.terminate(drain).await,
-                ProjectInstance::Container(c) => c.terminate(drain).await,
-            }
-        }
-
-        if let Some(port) = proj.internal_port.take() {
-            self.port_allocator.release(port);
-        }
-
-        proj.last_health_status = Some("Offline".to_string());
-        proj.last_health_latency_ms = None;
-
+        let slot = self.slot(name)?;
+        let _op = slot.ops.lock().await;
+        // Persist "stopped" before the process goes away, so nothing restarts it.
         self.state_manager.set_target_state(name, TargetState::Stopped).await;
-        self.state_manager.update_runtime_info(name, None, None, None).await;
-
+        self.stop_locked(name, &slot, false).await;
         info!("Project '{}' stopped", name);
         Ok(())
     }
 
     pub async fn add_project(&self, mut config: ProjectConfig) -> Result<(), String> {
-        let mut projects = self.projects.lock().await;
-        let name = config.name.clone();
         if config.log_file.is_none() {
-            config.log_file = Some(self.config.log_dir.join(format!("{}.log", name)));
+            config.log_file = Some(self.log_dir.join(format!("{}.log", config.name)));
         }
-        projects.insert(
-            name.clone(),
-            ManagedProject {
-                config,
-                instance: None,
-                internal_port: None,
-                started_at: None,
-                restart_count: 0,
-                last_memory_mb: None,
-                last_health_latency_ms: None,
-                last_health_status: None,
-            },
-        );
+        config.validate().map_err(|e| format!("Invalid config for '{}': {}", config.name, e))?;
+        let name = config.name.clone();
+
+        if let Some(port) = config.port.filter(|_| config.proxy) {
+            let clash = self.all_slots().into_iter().find(|(other, slot)| {
+                let rt = slot.rt();
+                *other != name && rt.config.proxy && rt.config.port == Some(port)
+            });
+            if let Some((other, _)) = clash {
+                return Err(format!("Public port {} is already used by project '{}'", port, other));
+            }
+            self.port_allocator.exclude(port);
+        }
+
+        let mut map = self.projects.write().unwrap_or_else(|p| p.into_inner());
+        match map.get(&name) {
+            Some(slot) => {
+                // Takes effect on the next start/restart; the running instance keeps its config.
+                let mut rt = slot.rt();
+                let log_changed = rt.config.log_file != config.log_file
+                    || rt.config.max_log_mb != config.max_log_mb
+                    || rt.config.log_backups != config.log_backups;
+                if log_changed {
+                    rt.log = open_log(&config);
+                }
+                rt.config = config;
+            }
+            None => {
+                map.insert(name.clone(), Arc::new(Slot { ops: AsyncMutex::new(()), rt: StdMutex::new(Runtime::new(config)) }));
+            }
+        }
         info!("Project '{}' registered into supervisor", name);
         Ok(())
     }
 
     pub async fn remove_project(&self, name: &str) -> Result<(), String> {
-        let _ = self.stop_project(name).await;
+        let slot = self.slot(name)?;
+        let _op = slot.ops.lock().await;
+        self.state_manager.set_target_state(name, TargetState::Stopped).await;
+        self.stop_locked(name, &slot, false).await;
         self.proxy_manager.remove_proxy(name).await;
         self.state_manager.remove_project(name).await;
-
-        let mut projects = self.projects.lock().await;
-        if projects.remove(name).is_none() {
-            return Err(format!("Project '{}' not found", name));
-        }
+        self.projects.write().unwrap_or_else(|p| p.into_inner()).remove(name);
         info!("Project '{}' removed from supervisor and proxies stopped", name);
         Ok(())
     }
 
-    pub async fn get_status_list(&self) -> Vec<ProjectStatusDto> {
-        let projects = self.projects.lock().await;
-        let mut list = Vec::new();
-
-        for (name, proj) in projects.iter() {
-            let is_running = proj.instance.is_some();
-            let status = if is_running { "RUNNING".to_string() } else { "STOPPED".to_string() };
-            let uptime = proj.started_at.map(|t| t.elapsed().as_secs());
-
-            let (pid, container_id) = match &proj.instance {
-                Some(ProjectInstance::Process(p)) => (Some(p.pid), None),
-                Some(ProjectInstance::Container(c)) => (None, Some(c.container_id.clone())),
-                None => (None, None),
-            };
-
-            let runtime = proj.config.runtime.clone().unwrap_or_else(|| {
-                if proj.config.image.is_some() {
-                    "docker".to_string()
-                } else {
-                    "native".to_string()
-                }
-            });
-
-            let health_str = if is_running {
-                proj.last_health_status.clone().unwrap_or_else(|| "200 OK".to_string())
-            } else {
-                "Offline".to_string()
-            };
-
-            list.push(ProjectStatusDto {
-                name: name.clone(),
-                runtime,
-                cwd: proj.config.cwd.clone(),
-                port: proj.config.port,
-                internal_port: proj.internal_port,
-                pid,
-                container_id,
-                status: status.clone(),
-                uptime_secs: uptime,
-                memory_mb: proj.last_memory_mb,
-                health_endpoint: proj.config.health_check.clone(),
-                health_status: health_str,
-                health_latency_ms: proj.last_health_latency_ms,
-            });
+    /// Hooks, spawn and health gate for a new instance. On any failure the candidate is terminated
+    /// and its port released; nothing about the current instance changes.
+    async fn launch(
+        &self,
+        name: &str,
+        config: &ProjectConfig,
+        log: &SharedLog,
+        image_override: Option<&str>,
+    ) -> Result<(Arc<ProjectInstance>, Option<f64>), String> {
+        if self.shutdown.is_cancelled() {
+            return Err("daemon is shutting down".to_string());
         }
 
-        list
-    }
-
-    /// Gracefully stop all active instances without changing persisted TargetState
-    /// so apps marked TargetState::Running automatically recover when the daemon restarts.
-    pub async fn stop_all(&self) {
-        let mut to_terminate = Vec::new();
-        {
-            let mut projects = self.projects.lock().await;
-            for (name, proj) in projects.iter_mut() {
-                self.proxy_manager.swap_target(name, None).await;
-                if let Some(inst) = proj.instance.take() {
-                    to_terminate.push((name.clone(), inst, proj.config.drain_timeout));
-                }
-                if let Some(port) = proj.internal_port.take() {
-                    self.port_allocator.release(port);
-                }
-                proj.last_health_status = Some("Offline".to_string());
-                proj.last_health_latency_ms = None;
+        if let Some(cmd) = &config.pre_start {
+            tokio::select! {
+                result = run_hook("pre_start", cmd, config, log) => result?,
+                _ = self.shutdown.cancelled() => return Err("daemon is shutting down".to_string()),
             }
         }
 
-        for (name, mut inst, drain) in to_terminate {
-            match &mut inst {
-                ProjectInstance::Process(p) => p.terminate(drain).await,
-                ProjectInstance::Container(c) => c.terminate(drain).await,
-            }
-            self.state_manager.update_runtime_info(&name, None, None, None).await;
-            info!("Project '{}' stopped during daemon shutdown", name);
-        }
-    }
-
-    pub async fn get_project_info(&self, name: &str) -> Option<ProjectInfoDto> {
-        let projects = self.projects.lock().await;
-        let proj = projects.get(name)?;
-        let is_running = proj.instance.is_some();
-        let status = if is_running { "RUNNING".to_string() } else { "STOPPED".to_string() };
-        let uptime_secs = proj.started_at.map(|t| t.elapsed().as_secs());
-
-        let (pid, container_id) = match &proj.instance {
-            Some(ProjectInstance::Process(p)) => (Some(p.pid), None),
-            Some(ProjectInstance::Container(c)) => (None, Some(c.container_id.clone())),
-            None => (None, None),
-        };
-
-        let runtime = proj.config.runtime.clone().unwrap_or_else(|| {
-            if proj.config.image.is_some() {
-                "docker".to_string()
-            } else {
-                "native".to_string()
-            }
-        });
-
-        let health_status = if is_running {
-            proj.last_health_status.clone().unwrap_or_else(|| "200 OK".to_string())
+        let lease = if config.proxy {
+            let public_port = config.port.ok_or_else(|| format!("Project '{}' has no port", name))?;
+            self.proxy_manager
+                .ensure_proxy(name, public_port, config.proxy_protocol)
+                .await
+                .map_err(|e| format!("Failed to bind public proxy port {}: {}", public_port, e))?;
+            Some(self.port_allocator.allocate().ok_or_else(|| "No available internal ports in range".to_string())?)
         } else {
-            "Offline".to_string()
+            None
         };
 
-        Some(ProjectInfoDto {
-            name: name.to_string(),
-            runtime,
-            status,
-            pid,
-            container_id,
-            internal_port: proj.internal_port,
-            uptime_secs,
-            memory_mb: proj.last_memory_mb,
-            restart_count: proj.restart_count,
-            health_status,
-            health_latency_ms: proj.last_health_latency_ms,
-            config: proj.config.clone(),
-            config_path: None,
-        })
+        let instance = if config.is_docker() {
+            ProjectInstance::Container(
+                RunningContainer::spawn(config, lease, image_override, log.clone())
+                    .await
+                    .map_err(|e| format!("Failed to start container: {}", e))?,
+            )
+        } else {
+            ProjectInstance::Process(
+                RunningProcess::spawn(config, lease, log.clone())
+                    .await
+                    .map_err(|e| format!("Failed to spawn process: {}", e))?,
+            )
+        };
+        let instance = Arc::new(instance);
+
+        // A candidate that crashes fails immediately instead of after the full startup timeout.
+        let outcome = tokio::select! {
+            result = startup_check(config, &instance) => result,
+            _ = instance.wait_exit() => Err(format!("process exited during startup (see `pyn logs {}`)", name)),
+            _ = self.shutdown.cancelled() => Err("daemon is shutting down".to_string()),
+        };
+        match outcome {
+            Ok(latency) => Ok((instance, latency)),
+            Err(e) => {
+                instance.terminate(0).await;
+                Err(e)
+            }
+        }
     }
 
-    fn spawn_crash_watcher(
-        supervisor: Arc<Self>,
-        name: String,
-        pid: Option<u32>,
-        container_id: Option<String>,
-    ) {
-        tokio::spawn(async move {
-            if let Some(cid) = container_id {
-                crate::docker::wait_for_container_exit(&cid).await;
-            } else if let Some(p) = pid {
-                use sysinfo::{Pid, System};
-                let mut sys = System::new();
-                let pid_sys = Pid::from(p as usize);
-                loop {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    sys.refresh_processes();
-                    if sys.process(pid_sys).is_none() {
-                        break;
-                    }
-                }
+    /// Makes `instance` the current one and returns the previous instance (to be retired by the caller).
+    fn activate(self: &Arc<Self>, name: &str, slot: &Arc<Slot>, instance: &Arc<ProjectInstance>, latency: Option<f64>) -> Option<Arc<ProjectInstance>> {
+        let old = {
+            let mut rt = slot.rt();
+            let old = rt.instance.replace(Arc::clone(instance));
+            rt.started_at = Some(Instant::now());
+            rt.last_health_latency_ms = latency;
+            rt.last_health_status = Some(if instance.internal_port().is_some() { "200 OK" } else { "Running" }.to_string());
+            rt.last_memory_mb = None;
+            rt.health_failures = 0;
+            rt.last_error = None;
+            old
+        };
+        self.spawn_exit_watcher(name, Arc::clone(instance));
+        old
+    }
+
+    async fn start_locked(self: &Arc<Self>, name: &str, slot: &Arc<Slot>, image_override: Option<&str>) -> Result<(), String> {
+        let (config, log) = {
+            let rt = slot.rt();
+            if rt.running().is_some() {
+                info!("Project '{}' is already running", name);
+                return Ok(());
             }
+            (rt.config.clone(), rt.log.clone())
+        };
 
-            let target = supervisor.state_manager.get_target_state(&name).await;
-            if target == TargetState::Running {
-                let (should_restart, backoff) = {
-                    let mut projects = supervisor.projects.lock().await;
-                    if let Some(proj) = projects.get_mut(&name) {
-                        proj.instance = None;
-                        proj.last_health_status = Some("Crashed".to_string());
-                        if proj.config.restart_on_crash && proj.restart_count < proj.config.max_restarts {
-                            let count = proj.restart_count;
-                            proj.restart_count += 1;
-                            let b = (proj.config.restart_backoff_seconds as f64
-                                * proj.config.restart_backoff_factor.powi(count as i32)) as u64;
-                            (true, b.max(1))
-                        } else {
-                            (false, 0)
-                        }
-                    } else {
-                        (false, 0)
-                    }
+        let (instance, latency) = match self.launch(name, &config, &log, image_override).await {
+            Ok(v) => v,
+            Err(e) => {
+                let mut rt = slot.rt();
+                rt.last_error = Some(e.clone());
+                rt.last_health_status = Some("Failed".to_string());
+                return Err(format!("Project '{}' failed to start: {}", name, e));
+            }
+        };
+        if self.shutdown.is_cancelled() {
+            instance.terminate(config.stop_timeout).await;
+            return Err("daemon is shutting down".to_string());
+        }
+
+        if let Some(old) = self.activate(name, slot, &instance, latency) {
+            self.retire(name, old, &config);
+        }
+        if config.proxy {
+            self.proxy_manager.swap_target(name, instance.internal_port()).await;
+        }
+        self.state_manager.update_runtime_info(name, instance.record()).await;
+        self.state_manager.set_target_state(name, TargetState::Running).await;
+        if let Some(img) = image_override {
+            slot.rt().config.image = Some(img.to_string());
+        }
+        self.spawn_post_start(&config, &log);
+        info!("Project '{}' started (port {:?})", name, instance.internal_port());
+        Ok(())
+    }
+
+    async fn restart_locked(self: &Arc<Self>, name: &str, slot: &Arc<Slot>, force: bool, image_override: Option<&str>) -> Result<(), String> {
+        if self.shutdown.is_cancelled() {
+            return Err("daemon is shutting down".to_string());
+        }
+        let (mut config, log, running) = {
+            let rt = slot.rt();
+            (rt.config.clone(), rt.log.clone(), rt.running().is_some())
+        };
+        if let Some(img) = image_override {
+            config.image = Some(img.to_string());
+        }
+        info!("Restarting project '{}' (force: {})", name, force);
+
+        if !running {
+            return self.start_locked(name, slot, image_override).await;
+        }
+
+        if force || !config.graceful_restart || !config.proxy {
+            self.stop_locked(name, slot, force).await;
+            self.start_locked(name, slot, image_override).await?;
+            slot.rt().restart_count += 1;
+            return Ok(());
+        }
+
+        // Hot-swap: the current instance keeps serving until the candidate is healthy.
+        let (instance, latency) = self.launch(name, &config, &log, image_override).await.map_err(|e| {
+            error!("Candidate for '{}' failed: {}. The running version was kept.", name, e);
+            format!("Candidate failed: {}. The running version was kept.", e)
+        })?;
+        if self.shutdown.is_cancelled() {
+            instance.terminate(config.stop_timeout).await;
+            return Err("daemon is shutting down".to_string());
+        }
+
+        let old = self.activate(name, slot, &instance, latency);
+        self.proxy_manager.swap_target(name, instance.internal_port()).await;
+        self.state_manager.update_runtime_info(name, instance.record()).await;
+        {
+            let mut rt = slot.rt();
+            rt.restart_count += 1;
+            if let Some(img) = image_override {
+                rt.config.image = Some(img.to_string());
+            }
+        }
+        if let Some(old) = old {
+            self.retire(name, old, &config);
+        }
+        self.spawn_post_start(&config, &log);
+        info!("Project '{}' restarted with zero downtime", name);
+        Ok(())
+    }
+
+    /// Removes the current instance, drains its connections and stops it. `immediate` skips the drain
+    /// and the graceful period (force restart).
+    async fn stop_locked(&self, name: &str, slot: &Arc<Slot>, immediate: bool) {
+        let (old, config) = {
+            let mut rt = slot.rt();
+            let old = rt.instance.take();
+            rt.last_health_status = Some("Offline".to_string());
+            rt.last_health_latency_ms = None;
+            rt.last_memory_mb = None;
+            (old, rt.config.clone())
+        };
+        if config.proxy {
+            self.proxy_manager.swap_target(name, None).await;
+        }
+        if let Some(old) = old {
+            if immediate {
+                old.terminate(0).await;
+            } else {
+                self.drain(name, &old, config.drain_timeout).await;
+                old.terminate(config.stop_timeout).await;
+            }
+        }
+        self.state_manager.update_runtime_info(name, RuntimeRecord::default()).await;
+    }
+
+    /// Waits until the proxy has no open connection to `instance` (or `drain_secs` pass).
+    async fn drain(&self, name: &str, instance: &ProjectInstance, drain_secs: u64) {
+        if let Some(port) = instance.internal_port() {
+            if !self.proxy_manager.wait_drained(name, port, Duration::from_secs(drain_secs)).await {
+                info!(
+                    "[{}] {} connection(s) still open after {}s drain; closing them",
+                    name,
+                    self.proxy_manager.active_connections(name, port),
+                    drain_secs
+                );
+            }
+        }
+    }
+
+    /// Drains and stops a replaced instance in the background. Its port is released only when the
+    /// process is gone (the lease is dropped with the instance).
+    fn retire(self: &Arc<Self>, name: &str, old: Arc<ProjectInstance>, config: &ProjectConfig) {
+        let sup = Arc::clone(self);
+        let name = name.to_string();
+        let (drain, stop) = (config.drain_timeout, config.stop_timeout);
+        self.tasks.spawn(async move {
+            sup.drain(&name, &old, drain).await;
+            old.terminate(stop).await;
+        });
+    }
+
+    // ── Crash handling ───────────────────────────────────────────────────────
+
+    fn spawn_exit_watcher(self: &Arc<Self>, name: &str, instance: Arc<ProjectInstance>) {
+        let sup = Arc::clone(self);
+        let name = name.to_string();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                _ = instance.wait_exit() => {}
+                _ = sup.shutdown.cancelled() => return,
+            }
+            sup.on_instance_exit(&name, instance.id()).await;
+        });
+    }
+
+    async fn on_instance_exit(self: &Arc<Self>, name: &str, instance_id: u64) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let Some(slot) = self.slot_opt(name) else { return };
+        let proxied = {
+            let mut rt = slot.rt();
+            // Only the *current* instance can crash. An instance we replaced (hot-swap) or stopped
+            // was already removed from the slot, so its exit is expected and ignored here.
+            if rt.instance.as_ref().map(|i| i.id()) != Some(instance_id) {
+                return;
+            }
+            rt.instance = None;
+            let uptime = rt.started_at.map(|t| t.elapsed()).unwrap_or_default();
+            if uptime >= Duration::from_secs(rt.config.min_uptime) {
+                rt.crash_count = 0;
+            }
+            rt.last_health_status = Some("Crashed".to_string());
+            rt.last_health_latency_ms = None;
+            rt.last_memory_mb = None;
+            rt.config.proxy
+        };
+
+        error!("[{}] Instance exited unexpectedly", name);
+        if proxied {
+            self.proxy_manager.swap_target(name, None).await;
+        }
+        self.state_manager.update_runtime_info(name, RuntimeRecord::default()).await;
+        if self.state_manager.get_target_state(name).await == TargetState::Running {
+            self.schedule_recovery(name, slot);
+        }
+    }
+
+    /// Restarts a crashed project with capped exponential backoff, retrying failed starts,
+    /// until `max_restarts` consecutive attempts have failed.
+    fn schedule_recovery(self: &Arc<Self>, name: &str, slot: Arc<Slot>) {
+        let sup = Arc::clone(self);
+        let name = name.to_string();
+        self.tasks.spawn(async move {
+            loop {
+                let (config, attempt) = {
+                    let rt = slot.rt();
+                    (rt.config.clone(), rt.crash_count)
                 };
+                if !config.restart_on_crash {
+                    error!("[{}] Crash recovery is disabled (restart_on_crash: false)", name);
+                    return;
+                }
+                if attempt >= config.max_restarts {
+                    let message = format!("gave up after {} consecutive restart attempts", attempt);
+                    error!("[{}] {}", name, message);
+                    slot.rt().last_error = Some(message);
+                    return;
+                }
+                slot.rt().crash_count = attempt + 1;
+                let delay = config.backoff_secs(attempt);
+                warn!("[{}] Restarting in {}s (attempt {}/{})", name, delay, attempt + 1, config.max_restarts);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    _ = sup.shutdown.cancelled() => return,
+                }
 
-                if should_restart {
-                    warn!("[{}] Project crashed unexpectedly! Backing off {}s before restarting...", name, backoff);
-                    tokio::time::sleep(tokio::time::Duration::from_secs(backoff)).await;
-                    let _ = supervisor.start_project(&name).await;
-                } else {
-                    error!("[{}] Project crashed and max restarts reached or crash recovery disabled", name);
+                let _op = slot.ops.lock().await;
+                let still_registered = sup.slot_opt(&name).is_some_and(|s| Arc::ptr_eq(&s, &slot));
+                if sup.shutdown.is_cancelled() || !still_registered {
+                    return;
+                }
+                if sup.state_manager.get_target_state(&name).await != TargetState::Running || slot.rt().running().is_some() {
+                    return; // stopped or started by someone else meanwhile
+                }
+                match sup.start_locked(&name, &slot, None).await {
+                    Ok(()) => return,
+                    Err(e) => error!("[{}] Restart attempt failed: {}", name, e),
                 }
             }
         });
     }
 
-    pub fn start_memory_guardian(supervisor: Arc<Self>) {
-        tokio::spawn(async move {
-            use sysinfo::{Pid, System};
-            let mut sys = System::new();
+    // ── Shutdown and startup reconciliation ──────────────────────────────────
 
-            loop {
-                tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+    /// Stops every instance without changing the persisted target state (so they come back when the
+    /// daemon restarts). Background loops stop first; whatever is still running after `deadline` is killed.
+    pub async fn stop_all(&self, deadline: Duration) {
+        self.shutdown.cancel();
+        let slots = self.all_slots();
 
-                let (proc_targets, container_targets) = {
-                    let projects = supervisor.projects.lock().await;
-                    let mut p_t = Vec::new();
-                    let mut c_t = Vec::new();
-                    for (name, proj) in projects.iter() {
-                        let limit = proj.config.max_memory_mb.unwrap_or(512.0);
-                        match &proj.instance {
-                            Some(ProjectInstance::Process(proc)) => {
-                                p_t.push((
-                                    name.clone(),
-                                    proc.pid,
-                                    limit,
-                                    proj.config.warning_threshold,
-                                    proj.config.restart_threshold,
-                                    proj.config.kill_threshold,
-                                ));
-                            }
-                            Some(ProjectInstance::Container(c)) => {
-                                c_t.push((
-                                    name.clone(),
-                                    c.container_id.clone(),
-                                    limit,
-                                    proj.config.warning_threshold,
-                                    proj.config.restart_threshold,
-                                    proj.config.kill_threshold,
-                                ));
-                            }
-                            None => {}
-                        }
-                    }
-                    (p_t, c_t)
+        let graceful = async {
+            let stops = slots.iter().map(|(name, slot)| async move {
+                let (instance, config) = {
+                    let mut rt = slot.rt();
+                    rt.last_health_status = Some("Offline".to_string());
+                    (rt.instance.take(), rt.config.clone())
                 };
+                if config.proxy {
+                    self.proxy_manager.swap_target(name, None).await;
+                }
+                if let Some(instance) = instance {
+                    self.drain(name, &instance, config.drain_timeout).await;
+                    instance.terminate(config.stop_timeout).await;
+                    info!("Project '{}' stopped during daemon shutdown", name);
+                }
+                self.state_manager.update_runtime_info(name, RuntimeRecord::default()).await;
+            });
+            futures_util::future::join_all(stops).await;
+            // Hot-swap retirements, hooks and in-flight launches (which abort on the cancelled token).
+            self.tasks.close();
+            self.tasks.wait().await;
+        };
 
-                if proc_targets.is_empty() && container_targets.is_empty() {
+        if tokio::time::timeout(deadline, graceful).await.is_err() {
+            error!("Shutdown took longer than {}s; killing everything still running", deadline.as_secs());
+            for (_, slot) in &slots {
+                if let Some(instance) = slot.rt().instance.take() {
+                    instance.kill_tree();
+                }
+            }
+            // Instances still held by background tasks are killed when those tasks are dropped
+            // (RunningProcess / RunningContainer kill their tree on drop).
+        }
+    }
+
+    /// Kills app processes and containers left behind by a previous daemon run (crash, kill -9,
+    /// power loss) before anything is started, so no second copy of an app ever runs.
+    /// Honours `kill_orphans_on_start` per project.
+    pub async fn reconcile_leftovers(&self) {
+        let configs: HashMap<String, ProjectConfig> =
+            self.all_slots().into_iter().map(|(name, slot)| (name, slot.rt().config.clone())).collect();
+        let mut seen_containers = false;
+
+        for (name, state) in self.state_manager.snapshot().await {
+            let allowed = configs.get(&name).map(|c| c.kill_orphans_on_start).unwrap_or(true);
+            if allowed {
+                if let Some(pid) = state.pid {
+                    match state.pid_start_time {
+                        Some(marker) if crate::proc_table::start_marker(pid) == Some(marker) => {
+                            warn!("[{}] Killing leftover process tree {} from a previous daemon run", name, pid);
+                            kill_leftover_tree(pid);
+                        }
+                        Some(_) => {} // gone, or the PID now belongs to another process
+                        None => warn!("[{}] Previous run recorded PID {} without a start time; not touching it", name, pid),
+                    }
+                }
+                seen_containers |= state.container_id.is_some();
+            }
+            if state.pid.is_some() || state.container_id.is_some() || state.internal_port.is_some() {
+                self.state_manager.update_runtime_info(&name, RuntimeRecord::default()).await;
+            }
+        }
+
+        let uses_docker = configs.values().any(|c| c.is_docker() && c.kill_orphans_on_start);
+        if seen_containers || uses_docker {
+            crate::docker::cleanup_orphan_containers().await;
+        }
+    }
+
+    // ── Background loops ─────────────────────────────────────────────────────
+
+    /// Every 5s: measures each instance's whole process tree (or container), records it, and acts on
+    /// the thresholds: warn, zero-downtime swap (only if there is RAM for a second copy), or kill
+    /// (the instance is then restarted by crash recovery).
+    pub fn start_memory_guardian(supervisor: Arc<Self>) {
+        let sup = Arc::clone(&supervisor);
+        supervisor.tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(GUARDIAN_INTERVAL) => {}
+                    _ = sup.shutdown.cancelled() => return,
+                }
+                sup.guardian_tick().await;
+            }
+        });
+    }
+
+    async fn guardian_tick(self: &Arc<Self>) {
+        let running = self.running_instances();
+        if running.is_empty() {
+            return;
+        }
+        let snapshot = tokio::task::spawn_blocking(|| {
+            let mut sys = sysinfo::System::new();
+            sys.refresh_memory();
+            (ProcTable::snapshot(), sys.available_memory() as f64 / (1024.0 * 1024.0))
+        })
+        .await;
+        let Ok((table, available_mb)) = snapshot else { return };
+
+        for (name, slot, instance) in running {
+            let memory_mb = match &*instance {
+                ProjectInstance::Process(p) => table.tree_rss_bytes(p.pid).map(|b| b as f64 / (1024.0 * 1024.0)),
+                ProjectInstance::Container(c) => c.get_memory_mb().await,
+            };
+            let Some(memory_mb) = memory_mb else { continue };
+
+            let action = {
+                let mut rt = slot.rt();
+                if rt.instance.as_ref().map(|i| i.id()) != Some(instance.id()) {
                     continue;
                 }
+                rt.last_memory_mb = Some(memory_mb);
+                memory_action(&mut rt, memory_mb, available_mb)
+            };
 
-                sys.refresh_processes();
-
-                let mut to_restart = Vec::new();
-                let mut to_kill = Vec::new();
-                let mut mem_updates = Vec::new();
-
-                for (name, pid, limit, warn_th, restart_th, kill_th) in proc_targets {
-                    let pid_sys = Pid::from(pid as usize);
-                    if let Some(proc) = sys.process(pid_sys) {
-                        let mem_mb = proc.memory() as f64 / (1024.0 * 1024.0);
-                        mem_updates.push((name.clone(), mem_mb));
-
-                        if limit > 0.0 {
-                            if mem_mb >= limit * kill_th {
-                                error!(
-                                    "[{}] HARD MEMORY CEILING EXCEEDED: {:.1} MB >= {:.1} MB (100%). Terminating immediately to protect OS.",
-                                    name, mem_mb, limit
-                                );
-                                to_kill.push(name);
-                            } else if mem_mb >= limit * restart_th {
-                                warn!(
-                                    "[{}] Memory threshold reached: {:.1} MB >= {:.1} MB ({:.0}%). Triggering zero-downtime hot-swap to recycle memory.",
-                                    name, mem_mb, limit * restart_th, restart_th * 100.0
-                                );
-                                to_restart.push(name);
-                            } else if mem_mb >= limit * warn_th {
-                                warn!(
-                                    "[{}] High memory warning: {:.1} MB / {:.1} MB ({:.0}%)",
-                                    name, mem_mb, limit, (mem_mb / limit) * 100.0
-                                );
-                            }
+            match action {
+                MemoryAction::None => {}
+                MemoryAction::Warn(message) => warn!("[{}] {}", name, message),
+                MemoryAction::Kill => {
+                    error!("[{}] Memory {:.1} MB reached the kill threshold; killing the instance (it will be restarted)", name, memory_mb);
+                    instance.kill_tree();
+                }
+                MemoryAction::Swap => {
+                    warn!("[{}] Memory {:.1} MB reached the restart threshold; hot-swapping to reclaim it", name, memory_mb);
+                    let sup = Arc::clone(self);
+                    self.tasks.spawn(async move {
+                        // Skip when another operation runs; the next tick re-evaluates after the cooldown.
+                        let Ok(_op) = slot.ops.try_lock() else { return };
+                        if let Err(e) = sup.restart_locked(&name, &slot, false, None).await {
+                            warn!("[{}] Memory hot-swap failed: {}", name, e);
                         }
-                    }
-                }
-
-                for (name, cid, limit, warn_th, restart_th, kill_th) in container_targets {
-                    if let Some(mb) = crate::docker::get_container_memory_mb(&cid).await {
-                        mem_updates.push((name.clone(), mb));
-                        if limit > 0.0 {
-                            if mb >= limit * kill_th {
-                                error!("[{}] Container hard memory limit exceeded: {:.1} MB >= {:.1} MB. Terminating.", name, mb, limit);
-                                to_kill.push(name);
-                            } else if mb >= limit * restart_th {
-                                warn!("[{}] Container memory threshold reached: {:.1} MB. Hot-swapping container.", name, mb);
-                                to_restart.push(name);
-                            } else if mb >= limit * warn_th {
-                                warn!("[{}] Container high memory warning: {:.1} MB / {:.1} MB", name, mb, limit);
-                            }
-                        }
-                    }
-                }
-
-                // Batch update memory readings in a single lock acquisition
-                if !mem_updates.is_empty() {
-                    let mut projects = supervisor.projects.lock().await;
-                    for (name, mb) in mem_updates {
-                        if let Some(proj) = projects.get_mut(&name) {
-                            proj.last_memory_mb = Some(mb);
-                        }
-                    }
-                }
-
-                for name in to_kill {
-                    let _ = supervisor.stop_project(&name).await;
-                }
-
-                for name in to_restart {
-                    let sup = Arc::clone(&supervisor);
-                    tokio::spawn(async move {
-                        let _ = sup.restart_project(&name, false, None).await;
                     });
                 }
             }
-        });
+        }
     }
 
+    /// Every 15s: probes each running instance. After `unhealthy_restart_after` consecutive failures
+    /// the hung instance is replaced with a zero-downtime restart.
     pub fn start_liveness_checker(supervisor: Arc<Self>) {
-        tokio::spawn(async move {
+        let sup = Arc::clone(&supervisor);
+        supervisor.tasks.spawn(async move {
             loop {
-                tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
-
-                let targets: Vec<(String, u16, pyn_core::HealthCheckType, String)> = {
-                    let projects = supervisor.projects.lock().await;
-                    projects.iter().filter_map(|(name, proj)| {
-                        if proj.instance.is_some() {
-                            proj.internal_port.map(|p| (
-                                name.clone(),
-                                p,
-                                proj.config.health_check_type.clone(),
-                                proj.config.health_check.clone(),
-                            ))
-                        } else {
-                            None
-                        }
-                    }).collect()
-                };
-
-                for (name, port, h_type, path) in targets {
-                    let (ok, latency) = pyn_core::probe_endpoint(port, &h_type, &path).await;
-                    let mut projects = supervisor.projects.lock().await;
-                    if let Some(proj) = projects.get_mut(&name) {
-                        if proj.instance.is_some() {
-                            proj.last_health_latency_ms = latency;
-                            proj.last_health_status = if ok {
-                                Some("200 OK".to_string())
-                            } else {
-                                Some("Degraded".to_string())
-                            };
-                        }
-                    }
+                tokio::select! {
+                    _ = tokio::time::sleep(LIVENESS_INTERVAL) => {}
+                    _ = sup.shutdown.cancelled() => return,
                 }
+                sup.liveness_tick().await;
             }
         });
     }
 
-    fn trigger_post_start(config: &ProjectConfig) {
-        if let Some(post_cmd) = &config.post_start {
-            let cmd_str = post_cmd.clone();
-            let cwd = config.cwd.clone();
-            let env = config.env.clone();
-            let name = config.name.clone();
-            tokio::spawn(async move {
-                info!("[{}] Running post_start hook: {}", name, cmd_str);
-                match crate::runner::run_shell_command(&cmd_str, &cwd, &env).await {
-                    Ok(status) => {
-                        if status.success() {
-                            info!("[{}] post_start hook completed successfully", name);
-                        } else {
-                            warn!("[{}] post_start hook exited with status {:?}", name, status.code());
-                        }
+    async fn liveness_tick(self: &Arc<Self>) {
+        let targets: Vec<_> = self
+            .running_instances()
+            .into_iter()
+            .filter_map(|(name, slot, instance)| {
+                let port = instance.internal_port()?;
+                let config = slot.rt().config.clone();
+                (config.health_check_type != HealthCheckType::None).then_some((name, slot, instance, port, config))
+            })
+            .collect();
+
+        let probes = targets.iter().map(|(_, _, _, port, config)| async move {
+            let target = HealthTarget {
+                port: *port,
+                check_type: &config.health_check_type,
+                path: &config.health_check,
+                host_header: config.health_check_host.as_deref(),
+            };
+            probe_endpoint(&target).await
+        });
+        let results = futures_util::future::join_all(probes).await;
+
+        for ((name, slot, instance, _, config), (ok, latency)) in targets.into_iter().zip(results) {
+            let replace = {
+                let mut rt = slot.rt();
+                if rt.instance.as_ref().map(|i| i.id()) != Some(instance.id()) {
+                    continue;
+                }
+                rt.last_health_latency_ms = latency;
+                if ok {
+                    rt.health_failures = 0;
+                    rt.last_health_status = Some("200 OK".to_string());
+                    false
+                } else {
+                    rt.health_failures += 1;
+                    rt.last_health_status = Some(format!("Degraded ({} failed checks)", rt.health_failures));
+                    let limit = config.unhealthy_restart_after;
+                    if limit > 0 && rt.health_failures >= limit {
+                        rt.health_failures = 0;
+                        true
+                    } else {
+                        false
                     }
-                    Err(e) => {
-                        error!("[{}] Failed to execute post_start hook: {}", name, e);
+                }
+            };
+            if replace {
+                error!("[{}] Failed {} health checks in a row; replacing the instance", name, config.unhealthy_restart_after);
+                let sup = Arc::clone(self);
+                self.tasks.spawn(async move {
+                    let Ok(_op) = slot.ops.try_lock() else { return };
+                    if let Err(e) = sup.restart_locked(&name, &slot, false, None).await {
+                        warn!("[{}] Replacing the unhealthy instance failed: {}", name, e);
                     }
+                });
+            }
+        }
+    }
+
+    fn spawn_post_start(&self, config: &ProjectConfig, log: &SharedLog) {
+        if let Some(cmd) = config.post_start.clone() {
+            let config = config.clone();
+            let log = log.clone();
+            self.tasks.spawn(async move {
+                if let Err(e) = run_hook("post_start", &cmd, &config, &log).await {
+                    warn!("[{}] {}", config.name, e);
                 }
             });
         }
+    }
+
+    // ── Read-only views (never wait for a running operation) ────────────────
+
+    pub async fn get_status_list(&self) -> Vec<ProjectStatusDto> {
+        self.all_slots().iter().map(|(name, slot)| status_dto(name, &slot.rt())).collect()
+    }
+
+    pub async fn get_project_info(&self, name: &str) -> Option<ProjectInfoDto> {
+        let slot = self.slot_opt(name)?;
+        let rt = slot.rt();
+        let status = status_dto(name, &rt);
+        Some(ProjectInfoDto {
+            name: name.to_string(),
+            runtime: status.runtime,
+            status: status.status,
+            pid: status.pid,
+            container_id: status.container_id,
+            internal_port: status.internal_port,
+            uptime_secs: status.uptime_secs,
+            memory_mb: status.memory_mb,
+            restart_count: rt.restart_count,
+            health_status: status.health_status,
+            health_latency_ms: status.health_latency_ms,
+            last_error: rt.last_error.clone(),
+            config: rt.config.clone(),
+            config_path: None,
+        })
+    }
+}
+
+async fn startup_check(config: &ProjectConfig, instance: &ProjectInstance) -> Result<Option<f64>, String> {
+    match instance.internal_port() {
+        Some(port) => {
+            let target = HealthTarget {
+                port,
+                check_type: &config.health_check_type,
+                path: &config.health_check,
+                host_header: config.health_check_host.as_deref(),
+            };
+            match wait_for_health(&target, config.startup_timeout).await {
+                (true, latency) => Ok(latency),
+                (false, _) => Err(format!("health check did not pass within {}s", config.startup_timeout)),
+            }
+        }
+        None => {
+            tokio::time::sleep(WORKER_STARTUP_GRACE).await;
+            Ok(None)
+        }
+    }
+}
+
+fn memory_action(rt: &mut Runtime, memory_mb: f64, available_mb: f64) -> MemoryAction {
+    let Some(limit) = rt.config.max_memory_mb else { return MemoryAction::None };
+    let now = Instant::now();
+    if memory_mb >= limit * rt.config.kill_threshold {
+        return MemoryAction::Kill;
+    }
+    let warn_due = rt.memory_warned_at.is_none_or(|t| now.duration_since(t) >= MEMORY_WARNING_INTERVAL);
+    if memory_mb >= limit * rt.config.restart_threshold {
+        let cooling = rt.memory_swap_after.is_some_and(|t| now < t);
+        if cooling {
+            return MemoryAction::None;
+        }
+        if rt.config.proxy && rt.config.graceful_restart && available_mb >= memory_mb * SWAP_MEMORY_MARGIN {
+            rt.memory_swap_after = Some(now + MEMORY_SWAP_COOLDOWN);
+            return MemoryAction::Swap;
+        }
+        if warn_due {
+            rt.memory_warned_at = Some(now);
+            return MemoryAction::Warn(format!(
+                "Memory {:.1} MB is over the restart threshold, but only {:.0} MB RAM is free; not starting a second copy (kill threshold still applies)",
+                memory_mb, available_mb
+            ));
+        }
+        return MemoryAction::None;
+    }
+    if memory_mb >= limit * rt.config.warning_threshold && warn_due {
+        rt.memory_warned_at = Some(now);
+        return MemoryAction::Warn(format!("High memory: {:.1} MB / {:.1} MB", memory_mb, limit));
+    }
+    MemoryAction::None
+}
+
+fn kill_leftover_tree(pid: u32) {
+    #[cfg(unix)]
+    crate::unix_proc::signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+    #[cfg(windows)]
+    {
+        // Normally the Job Object already killed the tree when the old daemon died; this covers the rest.
+        let table = ProcTable::snapshot();
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes();
+        for member in table.tree(pid) {
+            if let Some(process) = sys.process(sysinfo::Pid::from(member as usize)) {
+                process.kill();
+            }
+        }
+    }
+}
+
+fn status_dto(name: &str, rt: &Runtime) -> ProjectStatusDto {
+    let running = rt.running();
+    let runtime = rt
+        .config
+        .runtime
+        .clone()
+        .unwrap_or_else(|| if rt.config.image.is_some() { "docker" } else { "native" }.to_string());
+    ProjectStatusDto {
+        name: name.to_string(),
+        runtime,
+        cwd: rt.config.cwd.clone(),
+        port: rt.config.port.filter(|_| rt.config.proxy),
+        internal_port: running.and_then(|i| i.internal_port()),
+        pid: running.and_then(|i| i.pid()),
+        container_id: running.and_then(|i| i.container_id()),
+        status: if running.is_some() { "RUNNING" } else { "STOPPED" }.to_string(),
+        uptime_secs: running.and(rt.started_at).map(|t| t.elapsed().as_secs()),
+        memory_mb: running.and(rt.last_memory_mb),
+        health_endpoint: rt.config.health_check.clone(),
+        health_status: match running {
+            Some(_) => rt.last_health_status.clone().unwrap_or_else(|| "Starting".to_string()),
+            None => rt.last_health_status.clone().filter(|s| s == "Crashed" || s == "Failed").unwrap_or_else(|| "Offline".to_string()),
+        },
+        health_latency_ms: running.and(rt.last_health_latency_ms),
     }
 }
 
@@ -770,6 +1019,204 @@ pub struct ProjectInfoDto {
     pub restart_count: u32,
     pub health_status: String,
     pub health_latency_ms: Option<f64>,
+    /// Why the last start/restart failed, or why crash recovery gave up.
+    #[serde(default)]
+    pub last_error: Option<String>,
     pub config: ProjectConfig,
     pub config_path: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime_with_limit(limit: f64) -> Runtime {
+        let config = ProjectConfig {
+            name: "app".into(),
+            port: Some(3000),
+            cmd: Some("x".into()),
+            max_memory_mb: Some(limit),
+            log_file: Some(std::env::temp_dir().join("pyn_guardian_test.log")),
+            ..ProjectConfig::default()
+        };
+        Runtime::new(config)
+    }
+
+    #[test]
+    fn guardian_is_off_without_a_limit() {
+        let mut rt = runtime_with_limit(100.0);
+        rt.config.max_memory_mb = None;
+        assert!(matches!(memory_action(&mut rt, 10_000.0, 100_000.0), MemoryAction::None));
+    }
+
+    #[test]
+    fn guardian_kills_at_the_hard_threshold() {
+        let mut rt = runtime_with_limit(100.0);
+        assert!(matches!(memory_action(&mut rt, 100.0, 100_000.0), MemoryAction::Kill));
+    }
+
+    #[test]
+    fn guardian_swaps_once_then_cools_down() {
+        let mut rt = runtime_with_limit(100.0);
+        assert!(matches!(memory_action(&mut rt, 95.0, 100_000.0), MemoryAction::Swap));
+        assert!(matches!(memory_action(&mut rt, 95.0, 100_000.0), MemoryAction::None), "cooldown");
+    }
+
+    #[test]
+    fn guardian_does_not_swap_without_ram_for_a_second_copy() {
+        let mut rt = runtime_with_limit(100.0);
+        assert!(matches!(memory_action(&mut rt, 95.0, 50.0), MemoryAction::Warn(_)));
+        assert!(matches!(memory_action(&mut rt, 95.0, 50.0), MemoryAction::None), "warning is rate-limited");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lifecycle_tests {
+    //! End-to-end checks with real processes (Unix): no instance or child survives stop, restart or crash.
+    use super::*;
+    use std::collections::HashSet;
+    use tokio::net::TcpListener;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pyn_sup_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    }
+
+    /// A worker that starts a child of its own, so we can check the whole tree is cleaned up.
+    fn worker(name: &str, dir: &std::path::Path) -> ProjectConfig {
+        ProjectConfig {
+            name: name.into(),
+            cwd: dir.to_string_lossy().to_string(),
+            cmd: Some("sleep 300 & sleep 300; wait".into()),
+            proxy: false,
+            health_check_type: HealthCheckType::None,
+            stop_timeout: 2,
+            drain_timeout: 0,
+            restart_backoff_seconds: 1,
+            log_file: Some(dir.join(format!("{}.log", name))),
+            ..ProjectConfig::default()
+        }
+    }
+
+    async fn supervisor(dir: &std::path::Path) -> Arc<Supervisor> {
+        let state = Arc::new(StateManager::new(Some(dir.join("state.json"))));
+        let base = free_port().await;
+        let allocator = PortAllocator::new(base.saturating_add(1), base.saturating_add(50), HashSet::new());
+        let config = PynConfig { log_dir: dir.to_path_buf(), ..PynConfig::default() };
+        Arc::new(Supervisor::new(config, allocator, Arc::new(ProxyManager::default()), state))
+    }
+
+    fn group_alive(pgid: u32) -> bool {
+        nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pgid as i32), None).is_ok()
+    }
+
+    fn current_pid(sup: &Supervisor, name: &str) -> Option<u32> {
+        sup.slot_opt(name)?.rt().running().and_then(|i| i.pid())
+    }
+
+    #[tokio::test]
+    async fn stop_kills_the_whole_tree() {
+        let dir = temp_dir("stop");
+        let sup = supervisor(&dir).await;
+        sup.add_project(worker("w", &dir)).await.unwrap();
+        sup.start_project("w").await.unwrap();
+        let pid = current_pid(&sup, "w").unwrap();
+        assert!(group_alive(pid));
+
+        sup.stop_project("w").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!group_alive(pid), "no process of the group may survive a stop");
+        assert_eq!(sup.state_manager.get_target_state("w").await, TargetState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn restart_is_not_mistaken_for_a_crash() {
+        let dir = temp_dir("restart");
+        let sup = supervisor(&dir).await;
+        sup.add_project(worker("w", &dir)).await.unwrap();
+        sup.start_project("w").await.unwrap();
+        let first = current_pid(&sup, "w").unwrap();
+
+        sup.restart_project("w", false, None).await.unwrap();
+        let second = current_pid(&sup, "w").unwrap();
+        assert_ne!(first, second);
+
+        // Give the old exit watcher time to (wrongly) react.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(current_pid(&sup, "w"), Some(second), "the new instance must stay current");
+        assert!(!group_alive(first));
+        assert!(group_alive(second));
+        assert_eq!(sup.slot_opt("w").unwrap().rt().crash_count, 0);
+        sup.stop_all(Duration::from_secs(10)).await;
+        assert!(!group_alive(second));
+    }
+
+    #[tokio::test]
+    async fn crash_is_recovered_with_a_new_instance() {
+        let dir = temp_dir("crash");
+        let sup = supervisor(&dir).await;
+        sup.add_project(worker("w", &dir)).await.unwrap();
+        sup.start_project("w").await.unwrap();
+        let first = current_pid(&sup, "w").unwrap();
+
+        crate::unix_proc::signal_group(first, nix::sys::signal::Signal::SIGKILL);
+        let mut recovered = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            recovered = current_pid(&sup, "w").filter(|p| *p != first);
+            if recovered.is_some() {
+                break;
+            }
+        }
+        let second = recovered.expect("crash recovery should start a new instance");
+        assert!(group_alive(second));
+        sup.stop_all(Duration::from_secs(10)).await;
+        assert!(!group_alive(second));
+    }
+
+    #[tokio::test]
+    async fn failed_candidate_keeps_the_running_version() {
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return; // needs a real HTTP server
+        }
+        let dir = temp_dir("rollback");
+        let sup = supervisor(&dir).await;
+        let port = free_port().await;
+        let web = ProjectConfig {
+            proxy: true,
+            port: Some(port),
+            cmd: Some("exec python3 -m http.server $PORT --bind 127.0.0.1".into()),
+            health_check_type: HealthCheckType::Tcp,
+            startup_timeout: 20,
+            ..worker("web", &dir)
+        };
+        sup.add_project(web).await.unwrap();
+        sup.start_project("web").await.unwrap();
+        let active = current_pid(&sup, "web").unwrap();
+
+        // The next candidate fails its pre_start hook: the running instance must be untouched.
+        sup.slot_opt("web").unwrap().rt().config.pre_start = Some("exit 3".into());
+        assert!(sup.restart_project("web", false, None).await.is_err());
+        assert_eq!(current_pid(&sup, "web"), Some(active), "rollback keeps the active instance");
+        assert!(group_alive(active));
+        sup.stop_all(Duration::from_secs(10)).await;
+        assert!(!group_alive(active));
+    }
+
+    #[tokio::test]
+    async fn hook_timeout_kills_the_hook() {
+        let dir = temp_dir("hook");
+        let config = ProjectConfig { hook_timeout: 1, ..worker("h", &dir) };
+        let log = open_log(&config);
+        let started = Instant::now();
+        let result = run_hook("pre_start", "sleep 30", &config, &log).await;
+        assert!(result.unwrap_err().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

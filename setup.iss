@@ -48,6 +48,7 @@ Name: "cli"; Description: "CLI only (Command Line Interface)"; Flags: exclusive
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut for PYN Manager"; GroupDescription: "Shortcuts:"; Components: full gui
+Name: "pscompletion"; Description: "Enable PowerShell tab completion (sets your PowerShell execution policy to RemoteSigned)"; GroupDescription: "Command line:"; Components: full cli; Flags: unchecked
 
 [Files]
 ; Core CLI & Background Daemon (always installed for all editions)
@@ -67,24 +68,28 @@ Name: "{autoprograms}\PYN"; Filename: "{app}\{#MyGuiExeName}"; IconFilename: "{a
 Name: "{autodesktop}\PYN"; Filename: "{app}\{#MyGuiExeName}"; IconFilename: "{app}\data\logo.ico"; Components: full gui; Tasks: desktopicon
 
 [Run]
-; 1. Clean up any previous service instance
-Filename: "{sys}\sc.exe"; Parameters: "stop pyn"; Flags: runhidden
-Filename: "{sys}\sc.exe"; Parameters: "delete pyn"; Flags: runhidden
+; 1. Clean up any previous service instance. `net stop` waits until the service has really stopped
+;    (it drains managed apps first); `sc delete` would otherwise leave it "marked for deletion".
+Filename: "{sys}\net.exe"; Parameters: "stop pyn"; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "delete pyn"; Flags: runhidden waituntilterminated
 
 ; 2. Register and start background Windows Service (zero terminal windows, starts on boot)
-Filename: "{sys}\sc.exe"; Parameters: "create pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "create pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; Flags: runhidden waituntilterminated
+; Restart the service automatically if it crashes or exits with an error (5s, 30s, then every 60s; counter resets daily).
+Filename: "{sys}\sc.exe"; Parameters: "failure pyn reset= 86400 actions= restart/5000/restart/30000/restart/60000"; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "failureflag pyn 1"; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start pyn"; Flags: runhidden
 
-; 3. Configure PowerShell dynamic tab autocompletion in user profile
-Filename: "{app}\{#MyAppExeName}"; Parameters: "completion --install"; Flags: runhidden; Components: full cli
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force; $paths = @(\""{userdocs}\WindowsPowerShell\Microsoft.PowerShell_profile.ps1\"", \""{userdocs}\PowerShell\Microsoft.PowerShell_profile.ps1\""); foreach ($p in $paths) {{ $dir = Split-Path $p; if (!(Test-Path $dir)) {{ New-Item -ItemType Directory -Force -Path $dir | Out-Null }}; if (!(Test-Path $p)) {{ New-Item -ItemType File -Force -Path $p | Out-Null }}; if ((Get-Content $p -Raw -ErrorAction SilentlyContinue) -notmatch 'pyn completion') {{ Add-Content -Path $p -Value '`nif (Get-Command pyn -ErrorAction SilentlyContinue) {{{{ pyn completion powershell | Out-String | Invoke-Expression }}}} elseif (Test-Path \""{app}\pyn.exe\"") {{{{ & \""{app}\pyn.exe\"" completion powershell | Out-String | Invoke-Expression }}}}' }} }}"""; Flags: runhidden; Components: full cli
+; 3. PowerShell tab completion (only when the user ticked the task: it changes the execution policy)
+Filename: "{app}\{#MyAppExeName}"; Parameters: "completion --install"; Flags: runhidden; Components: full cli; Tasks: pscompletion
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force; $paths = @(\""{userdocs}\WindowsPowerShell\Microsoft.PowerShell_profile.ps1\"", \""{userdocs}\PowerShell\Microsoft.PowerShell_profile.ps1\""); foreach ($p in $paths) {{ $dir = Split-Path $p; if (!(Test-Path $dir)) {{ New-Item -ItemType Directory -Force -Path $dir | Out-Null }}; if (!(Test-Path $p)) {{ New-Item -ItemType File -Force -Path $p | Out-Null }}; if ((Get-Content $p -Raw -ErrorAction SilentlyContinue) -notmatch 'pyn completion') {{ Add-Content -Path $p -Value '`nif (Get-Command pyn -ErrorAction SilentlyContinue) {{{{ pyn completion powershell | Out-String | Invoke-Expression }}}} elseif (Test-Path \""{app}\pyn.exe\"") {{{{ & \""{app}\pyn.exe\"" completion powershell | Out-String | Invoke-Expression }}}}' }} }}"""; Flags: runhidden; Components: full cli; Tasks: pscompletion
 
 ; 4. Launch the desktop GUI on wizard completion (for Full or GUI)
 Filename: "{app}\{#MyGuiExeName}"; Description: "Launch PYN Manager"; Flags: nowait postinstall skipifsilent; Components: full gui
 
 [UninstallRun]
 ; Stop and remove the Windows Service before files get deleted
-Filename: "{sys}\sc.exe"; Parameters: "stop pyn"; Flags: runhidden waituntilterminated; RunOnceId: "StopPynService"
+Filename: "{sys}\net.exe"; Parameters: "stop pyn"; Flags: runhidden waituntilterminated; RunOnceId: "StopPynService"
 Filename: "{sys}\sc.exe"; Parameters: "delete pyn"; Flags: runhidden waituntilterminated; RunOnceId: "DeletePynService"
 
 [UninstallDelete]

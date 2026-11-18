@@ -4,6 +4,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use tracing::error;
 
 use crate::path::get_default_log_dir;
 
@@ -27,6 +28,19 @@ pub enum HealthCheckType {
     None,
 }
 
+/// When the Docker runner pulls an image.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PullPolicy {
+    /// Pull only when the image is not present locally (crash restarts never change the version).
+    #[default]
+    Missing,
+    /// Pull on every start (moving tags such as `:latest` may change the running version).
+    Always,
+    /// Never pull; the image must exist locally.
+    Never,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectConfig {
     #[serde(default)]
@@ -37,6 +51,9 @@ pub struct ProjectConfig {
     pub cmd: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    /// `false` for workers (Celery, queues, schedulers): no public port, no proxy, no internal port.
+    #[serde(default = "default_true")]
+    pub proxy: bool,
     #[serde(default)]
     pub runtime: Option<String>,
     #[serde(default = "default_true")]
@@ -49,14 +66,31 @@ pub struct ProjectConfig {
     pub restart_backoff_factor: f64,
     #[serde(default = "default_max_restarts")]
     pub max_restarts: u32,
+    /// Upper bound for the crash-restart backoff, in seconds.
+    #[serde(default = "default_max_backoff")]
+    pub max_backoff_seconds: u64,
+    /// An instance that ran at least this long before crashing resets the restart counter.
+    #[serde(default = "default_min_uptime")]
+    pub min_uptime: u64,
     #[serde(default = "default_health_check")]
     pub health_check: String,
     #[serde(default)]
     pub health_check_type: HealthCheckType,
+    /// `Host` header for HTTP health checks (must be accepted by the app, e.g. Django ALLOWED_HOSTS).
+    #[serde(default)]
+    pub health_check_host: Option<String>,
+    /// Consecutive failed liveness probes (every 15s) after which a hung instance is replaced
+    /// with a zero-downtime restart. 0 = only report "Degraded".
+    #[serde(default = "default_unhealthy_restart_after")]
+    pub unhealthy_restart_after: u32,
     #[serde(default = "default_startup_timeout")]
     pub startup_timeout: u64,
+    /// Seconds old connections may keep running after traffic moved away (hot-swap / stop).
     #[serde(default = "default_drain_timeout")]
     pub drain_timeout: u64,
+    /// Seconds between the graceful stop signal (SIGTERM / docker stop) and a forced kill of the whole tree.
+    #[serde(default = "default_stop_timeout")]
+    pub stop_timeout: u64,
     #[serde(default)]
     pub log_file: Option<PathBuf>,
     #[serde(default)]
@@ -67,14 +101,22 @@ pub struct ProjectConfig {
     pub pre_start: Option<String>,
     #[serde(default)]
     pub post_start: Option<String>,
+    /// Seconds a pre_start / post_start hook may run before it is killed.
+    #[serde(default = "default_hook_timeout")]
+    pub hook_timeout: u64,
     #[serde(default = "default_max_log_mb")]
     pub max_log_mb: u64,
     #[serde(default = "default_log_backups")]
     pub log_backups: u32,
     #[serde(default = "default_true")]
     pub kill_orphans_on_start: bool,
-    #[serde(default = "default_max_memory_mb")]
+    /// Memory budget of the whole process tree / container in MB. `None` (default) disables the guardian.
+    #[serde(default)]
     pub max_memory_mb: Option<f64>,
+    /// Also enforce `max_memory_mb` in the OS (Windows Job Object commit limit, Docker memory limit).
+    /// Off by default: allocations then fail inside the app instead of a clean guardian restart.
+    #[serde(default)]
+    pub hard_memory_limit: bool,
     #[serde(default = "default_warning_threshold")]
     pub warning_threshold: f64,
     #[serde(default = "default_restart_threshold")]
@@ -87,9 +129,19 @@ pub struct ProjectConfig {
     pub image: Option<String>,
     #[serde(default)]
     pub container_port: Option<u16>,
+    #[serde(default)]
+    pub pull_policy: PullPolicy,
+    /// Send a PROXY protocol v1 header to the backend so it sees the real client IP (e.g. gunicorn `--proxy-protocol`).
+    #[serde(default)]
+    pub proxy_protocol: bool,
 }
 
 fn default_true() -> bool { true }
+fn default_max_backoff() -> u64 { 300 }
+fn default_min_uptime() -> u64 { 60 }
+fn default_stop_timeout() -> u64 { 10 }
+fn default_hook_timeout() -> u64 { 600 }
+fn default_unhealthy_restart_after() -> u32 { 4 }
 fn default_backoff() -> u64 { 5 }
 fn default_backoff_factor() -> f64 { 2.0 }
 fn default_max_restarts() -> u32 { 3 }
@@ -101,7 +153,6 @@ fn default_log_backups() -> u32 { 5 }
 fn default_warning_threshold() -> f64 { 0.80 }
 fn default_restart_threshold() -> f64 { 0.90 }
 fn default_kill_threshold() -> f64 { 1.00 }
-fn default_max_memory_mb() -> Option<f64> { Some(512.0) }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PynConfig {
@@ -117,6 +168,15 @@ pub struct PynConfig {
     pub internal_port_range_start: u16,
     #[serde(default = "default_internal_end")]
     pub internal_port_range_end: u16,
+    /// Address the public proxy ports listen on. Use 127.0.0.1 when nginx/another proxy sits in front.
+    #[serde(default = "default_proxy_bind_host")]
+    pub proxy_bind_host: String,
+    /// Connections with no traffic in either direction for this many seconds are closed.
+    #[serde(default = "default_proxy_idle_timeout")]
+    pub proxy_idle_timeout: u64,
+    /// Upper bound for a full daemon shutdown; whatever is still running afterwards is force-killed.
+    #[serde(default = "default_shutdown_timeout")]
+    pub shutdown_timeout: u64,
 }
 
 fn default_log_dir() -> PathBuf { get_default_log_dir() }
@@ -124,6 +184,9 @@ fn default_ipc_host() -> String { "127.0.0.1".to_string() }
 fn default_ipc_port() -> u16 { 46800 }
 fn default_internal_start() -> u16 { 19000 }
 fn default_internal_end() -> u16 { 19999 }
+fn default_proxy_bind_host() -> String { "0.0.0.0".to_string() }
+fn default_proxy_idle_timeout() -> u64 { 300 }
+fn default_shutdown_timeout() -> u64 { 90 }
 
 impl Default for PynConfig {
     fn default() -> Self {
@@ -134,6 +197,9 @@ impl Default for PynConfig {
             projects: HashMap::new(),
             internal_port_range_start: default_internal_start(),
             internal_port_range_end: default_internal_end(),
+            proxy_bind_host: default_proxy_bind_host(),
+            proxy_idle_timeout: default_proxy_idle_timeout(),
+            shutdown_timeout: default_shutdown_timeout(),
         }
     }
 }
@@ -143,38 +209,134 @@ impl PynConfig {
         let p = path.as_ref();
         let content = fs::read_to_string(p)
             .map_err(|e| ConfigError::Io(p.to_path_buf(), e))?;
-        
+
         let mut config: PynConfig = serde_yaml::from_str(&content)
             .map_err(|e| ConfigError::Yaml(p.to_path_buf(), e))?;
 
-        config.validate_and_normalize(p)?;
+        for problem in config.validate_and_normalize() {
+            error!("{:?}: {}", p, problem);
+        }
         Ok(config)
     }
 
-    pub fn validate_and_normalize<P: AsRef<Path>>(&mut self, _config_path: P) -> Result<(), ConfigError> {
-        let mut assigned_ports: HashMap<u16, String> = HashMap::new();
-
-        for (name, p_cfg) in self.projects.iter_mut() {
-            p_cfg.name = name.clone();
-
-            let port = p_cfg.port.ok_or_else(|| {
-                ConfigError::Validation(format!("Project '{}' must specify a 'port'", name))
-            })?;
-
-            if let Some(existing) = assigned_ports.get(&port) {
-                return Err(ConfigError::Validation(format!(
-                    "Port {} is already assigned to project '{}'",
-                    port, existing
-                )));
-            }
-            assigned_ports.insert(port, name.clone());
-
-            if p_cfg.log_file.is_none() {
-                p_cfg.log_file = Some(self.log_dir.join(format!("{}.log", name)));
+    /// Normalises every project and drops the invalid ones, returning one message per dropped project.
+    /// One broken project never takes the others down with it. Projects that claim the same public
+    /// port are all dropped: there is no safe way to guess which one was meant.
+    pub fn validate_and_normalize(&mut self) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut port_owners: HashMap<u16, Vec<String>> = HashMap::new();
+        for (name, p_cfg) in &self.projects {
+            if let Some(port) = p_cfg.port.filter(|_| p_cfg.proxy) {
+                port_owners.entry(port).or_default().push(name.clone());
             }
         }
 
+        let mut names: Vec<String> = self.projects.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            let mut p_cfg = self.projects.remove(&name).expect("key from the map");
+            p_cfg.name = name.clone();
+            if p_cfg.log_file.is_none() {
+                p_cfg.log_file = Some(self.log_dir.join(format!("{}.log", name)));
+            }
+
+            let result = p_cfg.validate().and_then(|()| match p_cfg.port.filter(|_| p_cfg.proxy) {
+                Some(port) => match port_owners.get(&port) {
+                    Some(owners) if owners.len() > 1 => {
+                        let mut owners = owners.clone();
+                        owners.sort();
+                        Err(format!("public port {} is claimed by several projects ({})", port, owners.join(", ")))
+                    }
+                    _ => Ok(()),
+                },
+                None => Ok(()),
+            });
+
+            match result {
+                Ok(()) => {
+                    self.projects.insert(name, p_cfg);
+                }
+                Err(e) => problems.push(format!("project '{}' skipped: {}", name, e)),
+            }
+        }
+        problems
+    }
+}
+
+impl ProjectConfig {
+    /// Checks one project's settings. The error explains what to change.
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_project_name(&self.name) {
+            return Err("name must be 1-100 letters, digits, '_' or '-'".to_string());
+        }
+        if self.proxy && self.port.is_none_or(|p| p == 0) {
+            return Err("'port' is required (set 'proxy: false' for workers without a port)".to_string());
+        }
+        let is_docker = self.runtime.as_deref() == Some("docker") || self.image.is_some();
+        if is_docker && self.image.as_deref().is_none_or(str::is_empty) {
+            return Err("docker projects need an 'image'".to_string());
+        }
+        if !is_docker && self.cmd.as_deref().is_none_or(|c| c.trim().is_empty()) {
+            return Err("'cmd' is required".to_string());
+        }
+        if let Some(mb) = self.max_memory_mb {
+            if mb.is_nan() || mb <= 0.0 {
+                return Err("'max_memory_mb' must be greater than 0 (or omitted to disable)".to_string());
+            }
+            let (w, r, k) = (self.warning_threshold, self.restart_threshold, self.kill_threshold);
+            if !(w > 0.0 && w <= r && r <= k) {
+                return Err("memory thresholds must satisfy 0 < warning <= restart <= kill".to_string());
+            }
+        }
+        if self.restart_backoff_factor.is_nan() || self.restart_backoff_factor < 1.0 {
+            return Err("'restart_backoff_factor' must be >= 1.0".to_string());
+        }
         Ok(())
+    }
+
+    /// Delay before crash restart number `attempt` (0-based), capped at `max_backoff_seconds`.
+    pub fn backoff_secs(&self, attempt: u32) -> u64 {
+        let raw = self.restart_backoff_seconds as f64 * self.restart_backoff_factor.powi(attempt.min(64) as i32);
+        let capped = raw.min(self.max_backoff_seconds.max(1) as f64);
+        (capped as u64).max(1)
+    }
+
+    pub fn is_docker(&self) -> bool {
+        self.runtime.as_deref() == Some("docker") || self.image.is_some()
+    }
+
+    /// Environment for the app: `env_file` (relative to `cwd`) first, then `env` overrides.
+    pub fn resolved_env(&self) -> HashMap<String, String> {
+        let mut env = HashMap::new();
+        if let Some(file) = &self.env_file {
+            let path = if file.is_relative() && !self.cwd.is_empty() { Path::new(&self.cwd).join(file) } else { file.clone() };
+            if !path.exists() {
+                error!("[{}] env_file {:?} does not exist", self.name, path);
+            }
+            env.extend(load_env_file(&path));
+        }
+        env.extend(self.env.clone());
+        env
+    }
+
+    /// Fills defaults that depend on where the project file lives.
+    fn normalize_loaded(mut self, file: &Path, name_hint: Option<String>) -> Self {
+        if let Some(name) = name_hint {
+            self.name = name;
+        }
+        if self.name.is_empty() {
+            self.name = file.parent().and_then(|pr| pr.file_name()).map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "app".to_string());
+        }
+        if self.cwd.is_empty() {
+            self.cwd = file.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string();
+        }
+        if self.proxy && self.port.is_none() {
+            self.port = Some(find_free_public_port(3000));
+        }
+        if self.log_file.is_none() {
+            self.log_file = Some(get_default_log_dir().join(format!("{}.log", self.name)));
+        }
+        self
     }
 }
 
@@ -183,64 +345,27 @@ pub fn load_single_project_file<P: AsRef<Path>>(path: P) -> Result<ProjectConfig
     let p = path.as_ref();
     let content = fs::read_to_string(p).map_err(|e| ConfigError::Io(p.to_path_buf(), e))?;
 
-    // Try parsing as raw ProjectConfig
-    if let Ok(mut proj) = serde_yaml::from_str::<ProjectConfig>(&content) {
-        if proj.name.is_empty() {
-            proj.name = p.parent().and_then(|pr| pr.file_name()).map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "app".to_string());
+    // Plain project, or wrapped as { project: ... } / { projects: { name: ... } }.
+    let project = if let Ok(proj) = serde_yaml::from_str::<ProjectConfig>(&content) {
+        Some(proj.normalize_loaded(p, None))
+    } else {
+        #[derive(Deserialize)]
+        struct WrappedConfig {
+            project: Option<ProjectConfig>,
+            projects: Option<HashMap<String, ProjectConfig>>,
         }
-        if proj.cwd.is_empty() {
-            proj.cwd = p.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string();
+        match serde_yaml::from_str::<WrappedConfig>(&content) {
+            Ok(WrappedConfig { project: Some(proj), .. }) => Some(proj.normalize_loaded(p, None)),
+            Ok(WrappedConfig { projects: Some(projects), .. }) => {
+                projects.into_iter().next().map(|(name, proj)| proj.normalize_loaded(p, Some(name)))
+            }
+            _ => None,
         }
-        if proj.port.is_none() {
-            proj.port = Some(find_free_public_port(3000));
-        }
-        if proj.log_file.is_none() {
-            proj.log_file = Some(get_default_log_dir().join(format!("{}.log", proj.name)));
-        }
-        return Ok(proj);
-    }
+    };
 
-    // Try parsing as wrapped { "project": ProjectConfig } or { "projects": { "name": ProjectConfig } }
-    #[derive(Deserialize)]
-    struct WrappedConfig {
-        project: Option<ProjectConfig>,
-        projects: Option<HashMap<String, ProjectConfig>>,
-    }
-
-    if let Ok(wrapped) = serde_yaml::from_str::<WrappedConfig>(&content) {
-        if let Some(mut proj) = wrapped.project {
-            if proj.name.is_empty() {
-                proj.name = p.parent().and_then(|pr| pr.file_name()).map(|f| f.to_string_lossy().to_string()).unwrap_or_else(|| "app".to_string());
-            }
-            if proj.cwd.is_empty() {
-                proj.cwd = p.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string();
-            }
-            if proj.port.is_none() {
-                proj.port = Some(find_free_public_port(3000));
-            }
-            if proj.log_file.is_none() {
-                proj.log_file = Some(get_default_log_dir().join(format!("{}.log", proj.name)));
-            }
-            return Ok(proj);
-        }
-        if let Some(projects) = wrapped.projects {
-            if let Some((name, mut proj)) = projects.into_iter().next() {
-                proj.name = name;
-                if proj.cwd.is_empty() {
-                    proj.cwd = p.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string();
-                }
-                if proj.port.is_none() {
-                    proj.port = Some(find_free_public_port(3000));
-                }
-                if proj.log_file.is_none() {
-                    proj.log_file = Some(get_default_log_dir().join(format!("{}.log", proj.name)));
-                }
-                return Ok(proj);
-            }
-        }
-    }
-
-    Err(ConfigError::Validation(format!("Could not parse valid project configuration from {:?}", p)))
+    let project = project.ok_or_else(|| ConfigError::Validation(format!("Could not parse valid project configuration from {:?}", p)))?;
+    project.validate().map_err(|e| ConfigError::Validation(format!("{:?}: {}", p, e)))?;
+    Ok(project)
 }
 
 impl Default for ProjectConfig {
@@ -250,30 +375,40 @@ impl Default for ProjectConfig {
             cwd: String::new(),
             cmd: None,
             port: None,
+            proxy: true,
             runtime: None,
             graceful_restart: true,
             restart_on_crash: true,
             restart_backoff_seconds: default_backoff(),
             restart_backoff_factor: default_backoff_factor(),
             max_restarts: default_max_restarts(),
+            max_backoff_seconds: default_max_backoff(),
+            min_uptime: default_min_uptime(),
             health_check: default_health_check(),
             health_check_type: HealthCheckType::Tcp,
+            health_check_host: None,
+            unhealthy_restart_after: default_unhealthy_restart_after(),
             startup_timeout: default_startup_timeout(),
             drain_timeout: default_drain_timeout(),
+            stop_timeout: default_stop_timeout(),
             log_file: None,
             env: HashMap::new(),
             env_file: None,
             pre_start: None,
             post_start: None,
+            hook_timeout: default_hook_timeout(),
             max_log_mb: default_max_log_mb(),
             log_backups: default_log_backups(),
             kill_orphans_on_start: true,
-            max_memory_mb: default_max_memory_mb(),
+            max_memory_mb: None,
+            hard_memory_limit: false,
             warning_threshold: default_warning_threshold(),
             restart_threshold: default_restart_threshold(),
             kill_threshold: default_kill_threshold(),
             image: None,
             container_port: None,
+            pull_policy: PullPolicy::default(),
+            proxy_protocol: false,
         }
     }
 }
@@ -294,29 +429,10 @@ impl ProjectConfig {
             cmd,
             port: Some(port),
             runtime: Some(runtime.to_string()),
-            graceful_restart: true,
-            restart_on_crash: true,
-            restart_backoff_seconds: 5,
-            restart_backoff_factor: 2.0,
-            max_restarts: 3,
-            health_check: "/".to_string(),
             health_check_type: health_type,
             startup_timeout,
             drain_timeout: 10,
-            log_file: None,
-            env: HashMap::new(),
-            env_file: None,
-            pre_start: None,
-            post_start: None,
-            max_log_mb: 20,
-            log_backups: 5,
-            kill_orphans_on_start: true,
-            max_memory_mb: Some(512.0),
-            warning_threshold: 0.8,
-            restart_threshold: 0.9,
-            kill_threshold: 1.0,
-            image: None,
-            container_port: None,
+            ..ProjectConfig::default()
         }
     }
 }
@@ -357,9 +473,9 @@ pub fn auto_detect_project_in_dir(dir: &Path) -> Result<ProjectConfig, ConfigErr
     // 4. Python (FastAPI / Django / Flask)
     if canonical.join("manage.py").exists() || canonical.join("requirements.txt").exists() || canonical.join("pyproject.toml").exists() {
         let cmd = if canonical.join("manage.py").exists() {
-            "python manage.py runserver 0.0.0.0:{port}".to_string()
+            "python manage.py runserver 127.0.0.1:{port}".to_string()
         } else if canonical.join("main.py").exists() {
-            "uvicorn main:app --host 0.0.0.0 --port {port}".to_string()
+            "uvicorn main:app --host 127.0.0.1 --port {port}".to_string()
         } else {
             "python app.py".to_string()
         };
@@ -436,6 +552,19 @@ pub fn find_free_public_port(start_port: u16) -> u16 {
     start_port
 }
 
+pub fn is_valid_project_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 100 {
+        return false;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return false;
+    }
+    trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 pub fn load_env_file<P: AsRef<Path>>(filepath: P) -> HashMap<String, String> {
     let mut env_vars = HashMap::new();
     let content = match fs::read_to_string(filepath) {
@@ -504,7 +633,7 @@ health_check_type: http
         assert_eq!(cfg.log_backups, 10);
         assert_eq!(cfg.health_check, "/health");
         assert_eq!(cfg.health_check_type, HealthCheckType::Http);
-        assert_eq!(cfg.max_memory_mb, Some(512.0));
+        assert_eq!(cfg.max_memory_mb, None, "the memory guardian is opt-in");
 
         let yaml_custom_mem = r#"
 name: custom-mem-service
@@ -575,5 +704,94 @@ max_memory_mb: 1024.0
         assert!(cfg.image.is_none());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn invalid_projects_are_skipped_not_fatal() {
+        let yaml = r#"
+projects:
+  web:
+    cwd: /srv/web
+    port: 3000
+    cmd: node server.js
+  broken:
+    cwd: /srv/broken
+    cmd: node server.js
+  worker:
+    cwd: /srv/worker
+    proxy: false
+    cmd: celery -A erp worker
+  api:
+    cwd: /srv/api
+    port: 8000
+    cmd: node api.js
+  dup:
+    cwd: /srv/dup
+    port: 3000
+    cmd: node other.js
+"#;
+        let mut cfg: PynConfig = serde_yaml::from_str(yaml).unwrap();
+        let problems = cfg.validate_and_normalize();
+        assert!(cfg.projects.contains_key("api"), "valid projects survive");
+        assert!(cfg.projects.contains_key("worker"), "workers need no port");
+        assert!(!cfg.projects.contains_key("broken"), "proxied project without a port is rejected");
+        assert!(!cfg.projects.contains_key("web") && !cfg.projects.contains_key("dup"), "both owners of a duplicate port are rejected");
+        assert_eq!(problems.len(), 3);
+    }
+
+    #[test]
+    fn backoff_is_capped() {
+        let cfg = ProjectConfig { max_backoff_seconds: 60, ..ProjectConfig::default() };
+        assert_eq!(cfg.backoff_secs(0), 5);
+        assert_eq!(cfg.backoff_secs(1), 10);
+        assert_eq!(cfg.backoff_secs(1000), 60);
+    }
+
+    #[test]
+    fn rejects_bad_memory_thresholds() {
+        let cfg = ProjectConfig {
+            name: "a".into(),
+            port: Some(1),
+            cmd: Some("x".into()),
+            max_memory_mb: Some(256.0),
+            restart_threshold: 1.2,
+            kill_threshold: 1.0,
+            ..ProjectConfig::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn env_file_is_resolved_relative_to_cwd() {
+        let dir = std::env::temp_dir().join(format!("pyn_envfile_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join(".env"), "SECRET=one\nKEEP=yes\n").unwrap();
+        let cfg = ProjectConfig {
+            cwd: dir.to_string_lossy().to_string(),
+            env_file: Some(PathBuf::from(".env")),
+            env: HashMap::from([("SECRET".to_string(), "override".to_string())]),
+            ..ProjectConfig::default()
+        };
+        let env = cfg.resolved_env();
+        assert_eq!(env.get("SECRET").map(String::as_str), Some("override"));
+        assert_eq!(env.get("KEEP").map(String::as_str), Some("yes"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_valid_project_name() {
+        assert!(is_valid_project_name("my-app"));
+        assert!(is_valid_project_name("backend_api_v2"));
+        assert!(is_valid_project_name("app123"));
+
+        assert!(!is_valid_project_name(""));
+        assert!(!is_valid_project_name("   "));
+        assert!(!is_valid_project_name("../evil"));
+        assert!(!is_valid_project_name("..\\evil"));
+        assert!(!is_valid_project_name("app/sub"));
+        assert!(!is_valid_project_name("app\\sub"));
+        assert!(!is_valid_project_name("app name"));
+        assert!(!is_valid_project_name("app$name"));
+        assert!(!is_valid_project_name(&"a".repeat(101)));
     }
 }

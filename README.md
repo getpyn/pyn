@@ -22,20 +22,22 @@ Supervise, monitor, and zero-downtime hot-swap any application — Node.js, Pyth
 - **True Background System Daemon**: Runs as an authentic Windows Service (Service Control Manager) on Windows and a `systemd` daemon on Linux. Boots automatically with zero black command prompt windows or logged-in user session required.
 - **Zero-Downtime Hot-Swaps**: Built-in Tokio TCP reverse proxy dynamically performs atomic traffic cutovers (`pyn restart <name>`), keeping old instances serving in-flight requests until new instances verify healthy.
 - **Automatic Failure Rollback**: If a candidate build fails its health check or crashes on startup, PYN immediately destroys the broken instance, frees internal ports, and keeps the active version running with 0ms downtime.
-- **Process Isolation & Anti-Zombie Protection**: Windows **Job Objects** (`KILL_ON_JOB_CLOSE`) and Linux **child subreaper** (`PR_SET_CHILD_SUBREAPER`) guarantee zero orphan process leaks even on abrupt termination.
-- **Automated Memory Guardian**: Enforces OS-level memory caps (`JOB_OBJECT_LIMIT_JOB_MEMORY`) with a default 512 MB ceiling per service. Background guardian monitors active RSS every 5 seconds and auto-triggers a zero-downtime hot-swap at 90% usage, allowing the OS kernel to recycle RAM with zero dropped packets.
+- **Process Isolation & Anti-Zombie Protection**: every instance runs in its own Windows **Job Object** (assigned before it can start children) or Unix **process group**. Stopping, crashing or dropping an instance always ends its whole tree; leftovers from a crashed daemon are cleaned up on the next start (verified by PID *and* start time).
+- **Memory Guardian** (opt-in per project with `max_memory_mb`): measures the whole process tree (or container) every 5 seconds, warns, hot-swaps with zero downtime at 90% (only when free RAM can hold a second copy, with a cooldown), and kills at 100% so crash recovery restarts it. `hard_memory_limit: true` additionally enforces the limit in the OS.
+- **Self-healing**: crash recovery with capped exponential backoff, and hung instances (failed health checks) are replaced automatically.
 - **Lifecycle Hooks**:
   - `pre_start`: Run database migrations, asset builds, or environment checks before starting (aborts safely if it fails).
   - `post_start`: Trigger cache warmups or deployment webhooks once the application is verified healthy (`200 OK`).
 - **Native Desktop GUI**: Real-time management dashboard (`pyn-gui.exe`) featuring a compact 840x500 footprint, live latency probes, memory meters, and modal inspector cards.
-- **Automated Log Rotation**: Built-in size-based rotation (`max_log_mb`) and backup retention (`log_backups`) for stdout and stderr streams.
-- **Docker & Compose Integration**: Native support for Docker container stacks, blue-green container replacements, and `x-pyn` extensions inside `docker-compose.yml`.
+- **Automated Log Rotation**: app output is piped through the daemon and rotated by size (`max_log_mb`, `log_backups`); `pyn logs` and the GUI only read the end of the file.
+- **Explicit Docker & Compose Integration**: Native `bollard` Docker Engine integration (`pyn add <image> --docker`) verifies the Docker daemon, inspects/pulls images, auto-detects `ExposedPorts`, and performs zero-downtime blue-green image swaps without touching your `Dockerfile` or CI/CD pipeline.
+- **Zero-Clutter Global Config Storage**: `pyn add` saves project definitions globally (`C:\pyn\data\projects\` on Windows / `/var/lib/pyn/projects/` on Linux) without polluting your repositories. Inspect live details anytime with `pyn info` or edit configs with `pyn config --edit`.
 
 ---
 
 ## Raw Configuration Reference
 
-Every project can be configured via a local `pyn.yaml` in its repository or globally via `config.yaml`.
+Every project registered with `pyn add` is stored globally in `<root>\data\projects\<name>.yaml` (`C:\pyn\data\projects\` on Windows, `/var/lib/pyn/projects/` on Linux) so your source repositories stay completely clean. Optional local `pyn.yaml` files and `config.yaml` overrides are also supported.
 
 ### Complete `pyn.yaml` Specification
 
@@ -69,7 +71,8 @@ restart_backoff_factor: 2.0          # Exponential backoff multiplier
 max_restarts: 5                      # Max sequential crash restarts before marking offline
 
 # 5. Memory Management & Guardian Watchdog
-max_memory_mb: 512.0                 # Memory limit in MB (defaults to 512.0 MB). Set null to disable.
+max_memory_mb: 512.0                 # Budget for the whole process tree in MB. Omit (default) to disable the guardian.
+hard_memory_limit: false             # Also enforce it in the OS (Windows Job Object / Docker memory limit)
 warning_threshold: 0.80              # 80% memory warning in daemon logs
 restart_threshold: 0.90              # 90% memory: auto-triggers zero-downtime hot-swap to reclaim RAM
 kill_threshold: 1.00                 # 100% memory: hard stop to protect OS kernel stability
@@ -94,7 +97,7 @@ container_port: 8080                 # Internal port app listens on inside the c
 ### Global Daemon Registry (`config.yaml`)
 
 - **Windows**: `C:\pyn\config.yaml`
-- **Linux**: `/etc/pyn/config.yaml`
+- **Linux**: `/etc/pyn/config.yaml` (or `$PYN_ROOT/config.yaml`)
 
 ```yaml
 projects:
@@ -110,6 +113,7 @@ projects:
   worker:
     cwd: C:\apps\worker
     cmd: python worker.py
+    proxy: false                     # worker: no public port, no proxy, no health port
     restart_on_crash: true
     max_memory_mb: 256.0
 ```
@@ -122,20 +126,30 @@ projects:
 1. Download and run `pyn-setup.exe` (select **Full**, **GUI only**, or **CLI only**).
 2. The installer automatically registers PYN as a native background Windows Service (`pyn.exe service`).
 
-To manage the service manually from an elevated terminal:
+To manage the service manually from an elevated terminal (`sc.exe stop pyn` drains all active processes cleanly and preserves their running state for the next start):
 ```powershell
 sc.exe start pyn     # Start daemon service
-sc.exe stop pyn      # Stop daemon service
+sc.exe stop pyn      # Gracefully stop daemon service
 ```
+
+The data folder (`C:\pyn\data`) is readable by SYSTEM and Administrators only, because its token gives full
+control of the daemon: run `pyn` / `pyn-gui` from an elevated terminal.
 
 ### Linux (Ubuntu / Debian / RHEL)
 ```bash
-# Copy binary to system path
 sudo cp pyn /usr/local/bin/
-
-# Register and start systemd service
-sudo pyn service install
+sudo cp packaging/linux/pyn.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now pyn     # config /etc/pyn, data /var/lib/pyn, logs /var/log/pyn
+sudo systemctl stop pyn             # drains and stops every app, then exits
 ```
+Run CLI commands with `sudo` (the token in `/var/lib/pyn` is owner-only).
+
+### Docker
+`packaging/docker/Dockerfile` runs PYN as the supervisor inside a container (tini as PID 1, non-root user,
+`PYN_ROOT=/var/lib/pyn` volume). Set `stop_grace_period` to at least `shutdown_timeout` + 10s (default 100s).
+To run *containers* with zero downtime, prefer Docker Compose / Kubernetes plus a reverse proxy; PYN's Docker
+runtime needs the Docker socket, which is root-equivalent.
 
 ---
 
@@ -146,36 +160,46 @@ All CLI commands communicate with the local background daemon over an HMAC-authe
 | Command | Action |
 |---|---|
 | `pyn list [project]` | Display table of all registered projects (Runtime, Public/Internal Ports, PID/CID, Memory, Status, Health). |
-| `pyn add <path>` | Register a project from a repository containing `pyn.yaml` (e.g. `pyn add .` or `pyn add C:\apps\api`). |
-| `pyn add [path] --name --port` | Register a project on-the-fly via flags (`--cmd`, `--cwd`, `--health-check`) without needing a YAML file. |
-| `pyn remove <project>` | Unregister a project from the daemon, close proxy listeners, and purge state (alias `pyn rm`). |
-| `pyn start <project>` | Start a specific registered project. |
-| `pyn stop <project>` | Gracefully stop a running project with connection draining. |
-| `pyn restart <project>` | Zero-downtime hot-swap with automatic failure rollback. |
-| `pyn restart <project> -f` | Force immediate hard restart (bypassing connection drain). |
-| `pyn restart <project> --image <tag>` | Blue-green hot-swap to a new Docker container image. |
-| `pyn logs <project>` | View or stream stdout and stderr logs (`-n <lines>`, `-f` to follow). |
+| `pyn add [target]` | Auto-detect bare-metal app in directory (ignores `Dockerfile`), load explicit YAML/Compose file, or pass `--port` / `--cmd`. Saves globally as `STOPPED`. |
+| `pyn add <image> --docker` | Verify Docker Engine & image (inspect/pull), auto-detect `ExposedPorts`, and register container (`--port`, `--container-port`, `--name`). |
+| `pyn remove [project]` | Unregister a project (or current folder), close proxy listeners, purge global YAML & state (alias `pyn rm`). |
+| `pyn start [project] [--all]` | Start one registered project (or current folder) or all registered projects (`--all`). |
+| `pyn stop [project] [--all]` | Gracefully stop one running project (or current folder) or all projects (`--all`) with connection draining. |
+| `pyn restart [project] [--all]` | Zero-downtime hot-swap with automatic failure rollback (`-f` force, `--image <tag>` container swap). |
+| `pyn info [project]` | Show complete configuration and live runtime details (automatically masks `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `KEY`, `AUTH` env vars). |
+| `pyn config [project] [-e]` | View global project configs or open them directly in your editor/folder browser (`--edit`). |
+| `pyn logs [project]` | View or stream stdout and stderr logs (`-n <lines>`, `-f` to follow). |
+| `pyn init [-f]` | Optional: generate a starter `pyn.yaml` template in the current directory. |
 | `pyn daemon` | Run the PYN daemon in foreground (for container PID 1 or debugging). |
+| `pyn service` | Windows Service entry point invoked by the Service Control Manager. |
+| `pyn completion [shell] [--install]` | Generate or install shell tab completion (`powershell`, `bash`, `zsh`, `fish`). |
 
-### Understanding `pyn add` & Working Directories
+### Understanding `pyn add` Workflows
 
-1. **Repository Mode (`pyn.yaml`)**:
+1. **Bare-Metal (Zero Config Files in Repo)**:
    ```bash
-   pyn add .                  # Registers current directory
-   pyn add C:\projects\api    # Registers specific directory
+   cd C:\projects\my-api
+   pyn add --port 8000                              # Auto-detects Node/Python/Go/Rust/Static (ignores Dockerfile)
+   pyn add --name api --port 8000 --cmd "node server.js"
+   pyn start api                                    # Makes it live
    ```
 
-2. **Flag Mode (Zero Configuration File)**:
-   - **Inside your project folder**: PYN automatically saves your current directory as the working directory (`cwd`):
-     ```bash
-     cd C:\projects\my-api
-     pyn add --name my-api --port 3000 --cmd "node app.js"
-     ```
-   - **From outside the project folder**: Pass the path directly or use `--cwd`:
-     ```bash
-     pyn add C:\projects\my-api --name my-api --port 3000 --cmd "node app.js"
-     pyn add --name my-api --port 3000 --cmd "node app.js" --cwd C:\projects\my-api
-     ```
+2. **Docker Containers (Explicit `--docker`, Untouched Dockerfile)**:
+   ```bash
+   pyn add myuser/frontend:latest --docker --port 3000
+   pyn add myuser/backend:latest --docker --port 8000 --container-port 8080 --name backend
+   pyn start --all
+   ```
+   To deploy a new image tag with zero downtime:
+   ```bash
+   pyn restart backend --image myuser/backend:v2
+   ```
+
+3. **Explicit Directory / Compose File**:
+   ```bash
+   pyn add .                                        # Auto-detects current folder and saves globally
+   pyn add docker-compose.yml                       # Registers compose services explicitly
+   ```
 
 ---
 

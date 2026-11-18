@@ -1,4 +1,5 @@
 pub mod docker;
+pub mod proc_table;
 pub mod runner;
 pub mod supervisor;
 
@@ -6,7 +7,7 @@ pub mod supervisor;
 pub mod windows_job;
 
 #[cfg(unix)]
-pub mod unix_subreaper;
+pub mod unix_proc;
 
 pub use docker::{verify_docker_and_image, RunningContainer};
 pub use runner::RunningProcess;

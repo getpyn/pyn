@@ -12,7 +12,8 @@ pyn-proxy.workspace = true
 pyn-ipc.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-thiserror.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender = "0.2"
 anyhow.workspace = true
 
 [target.'cfg(windows)'.dependencies]

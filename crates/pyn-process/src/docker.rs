@@ -1,22 +1,35 @@
 use std::collections::HashMap;
-use std::time::SystemTime;
-use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+use std::time::{Duration, SystemTime};
+use bollard::errors::Error as DockerError;
+use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig, PortBinding};
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, LogsOptionsBuilder,
-    RemoveContainerOptionsBuilder, StartContainerOptions, StatsOptionsBuilder,
-    StopContainerOptionsBuilder, WaitContainerOptionsBuilder,
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions, KillContainerOptions,
+    ListContainersOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder, StartContainerOptions,
+    StatsOptionsBuilder, StopContainerOptionsBuilder, WaitContainerOptionsBuilder,
 };
 use bollard::Docker;
 use futures_util::{StreamExt, TryStreamExt};
-use tokio::io::AsyncWriteExt;
+use tokio::sync::{watch, OnceCell};
 use tracing::{debug, error, info, warn};
 
-use pyn_core::{load_env_file, ProjectConfig};
+use pyn_core::{PortLease, ProjectConfig, PullPolicy, SharedLog};
+
+use crate::runner::next_instance_id;
+
+/// Label on every container PYN creates, so leftovers from a crashed daemon can be found and removed.
+pub const MANAGED_LABEL: &str = "pyn.managed";
+const PROJECT_LABEL: &str = "pyn.project";
+/// An image pull may not block a start/restart longer than this.
+const PULL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Every Docker API call that is not a pull or a long-poll wait is bounded by this.
+const API_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct RunningContainer {
+    pub id: u64,
     pub name: String,
     pub container_id: String,
-    pub internal_port: u16,
+    port: Option<PortLease>,
+    exit_rx: watch::Receiver<bool>,
     log_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -25,35 +38,54 @@ impl Drop for RunningContainer {
         if let Some(handle) = self.log_task.take() {
             handle.abort();
         }
+        if !self.has_exited() {
+            warn!("[{}] Container {} dropped while running; removing it", self.name, self.container_id);
+            remove_in_background(self.container_id.clone());
+        }
     }
 }
 
-/// Connects to the local Docker Engine via named pipe (Windows) or Unix socket (Linux/macOS),
-/// honoring `DOCKER_HOST` if set. Does not depend on the `docker` CLI binary or `PATH`.
-pub(crate) async fn connect_docker() -> Result<Docker, std::io::Error> {
-    if let Ok(client) = Docker::connect_with_defaults() {
-        if client.ping().await.is_ok() {
-            return Ok(client);
-        }
-    }
+static DOCKER: OnceCell<Docker> = OnceCell::const_new();
 
-    #[cfg(windows)]
-    if std::env::var_os("DOCKER_HOST").is_none() {
-        if let Ok(client) = Docker::connect_with_named_pipe(
-            r"\\.\pipe\dockerDesktopLinuxEngine",
-            120,
-            bollard::API_DEFAULT_VERSION,
-        ) {
-            if client.ping().await.is_ok() {
-                return Ok(client);
+/// Shared Docker Engine client (named pipe on Windows, Unix socket elsewhere, `DOCKER_HOST` honoured).
+/// Only a successful connection is cached, so PYN keeps working when Docker starts after it.
+pub(crate) async fn docker() -> Result<&'static Docker, std::io::Error> {
+    DOCKER
+        .get_or_try_init(|| async {
+            if let Ok(client) = Docker::connect_with_defaults() {
+                if matches!(tokio::time::timeout(API_TIMEOUT, client.ping()).await, Ok(Ok(_))) {
+                    return Ok(client);
+                }
             }
-        }
-    }
+            #[cfg(windows)]
+            if std::env::var_os("DOCKER_HOST").is_none() {
+                if let Ok(client) = Docker::connect_with_named_pipe(r"\\.\pipe\dockerDesktopLinuxEngine", 120, bollard::API_DEFAULT_VERSION) {
+                    if matches!(tokio::time::timeout(API_TIMEOUT, client.ping()).await, Ok(Ok(_))) {
+                        return Ok(client);
+                    }
+                }
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "Cannot connect to Docker Engine (is Docker Desktop / dockerd running?)",
+            ))
+        })
+        .await
+}
 
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotConnected,
-        "Cannot connect to Docker Engine (is Docker Desktop / dockerd running?)",
-    ))
+fn is_not_found(e: &DockerError) -> bool {
+    matches!(e, DockerError::DockerResponseServerError { status_code: 404, .. })
+}
+
+fn remove_in_background(container_id: String) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if let Ok(d) = docker().await {
+                let opts = RemoveContainerOptionsBuilder::new().force(true).build();
+                let _ = tokio::time::timeout(API_TIMEOUT, d.remove_container(&container_id, Some(opts))).await;
+            }
+        });
+    }
 }
 
 fn memory_mb_from_stats(mem: &bollard::models::ContainerMemoryStats) -> Option<f64> {
@@ -73,30 +105,59 @@ fn has_explicit_tag_or_digest(image: &str) -> bool {
         || image.rsplit('/').next().is_some_and(|last| last.contains(':'))
 }
 
-/// Queries one-shot memory usage (in MB) for a running container via the Docker Engine API.
+/// One-shot memory usage (MB) of a running container.
 pub(crate) async fn get_container_memory_mb(container_id: &str) -> Option<f64> {
-    let docker = connect_docker().await.ok()?;
-    let opts = StatsOptionsBuilder::new()
-        .stream(false)
-        .one_shot(true)
-        .build();
-    let mut stream = docker.stats(container_id, Some(opts));
-    if let Some(Ok(stats)) = stream.next().await {
-        return stats.memory_stats.as_ref().and_then(memory_mb_from_stats);
+    let d = docker().await.ok()?;
+    let opts = StatsOptionsBuilder::new().stream(false).one_shot(true).build();
+    let mut stream = d.stats(container_id, Some(opts));
+    match tokio::time::timeout(API_TIMEOUT, stream.next()).await {
+        Ok(Some(Ok(stats))) => stats.memory_stats.as_ref().and_then(memory_mb_from_stats),
+        _ => None,
     }
-    None
 }
 
-/// Waits until a container stops running via the Docker Engine API.
-pub(crate) async fn wait_for_container_exit(container_id: &str) {
-    let Ok(docker) = connect_docker().await else {
-        return;
+/// Returns once the container is confirmed not running (exited, removed, or killed).
+/// A broken stream or an unreachable Docker Engine is *not* treated as an exit: PYN re-checks
+/// until it knows, so a Docker restart doesn't trigger crash handling.
+async fn wait_for_container_exit(container_id: &str) {
+    loop {
+        if let Ok(d) = docker().await {
+            let opts = WaitContainerOptionsBuilder::new().condition("not-running").build();
+            match d.wait_container(container_id, Some(opts)).next().await {
+                Some(Ok(_)) => return,
+                // bollard reports a non-zero exit code as an error: the container did exit.
+                Some(Err(DockerError::DockerContainerWaitError { .. })) => return,
+                Some(Err(e)) if is_not_found(&e) => return,
+                Some(Err(e)) => debug!("Waiting for container {} failed: {}", container_id, e),
+                None => {}
+            }
+            match tokio::time::timeout(API_TIMEOUT, d.inspect_container(container_id, None::<InspectContainerOptions>)).await {
+                Ok(Ok(info)) if !info.state.as_ref().and_then(|s| s.running).unwrap_or(false) => return,
+                Ok(Err(e)) if is_not_found(&e) => return,
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Removes every container PYN created (label `pyn.managed=true`). Called at daemon start, when no
+/// container is managed yet, so anything found is a leftover from a previous run.
+pub async fn cleanup_orphan_containers() {
+    let Ok(d) = docker().await else { return };
+    let filters = HashMap::from([("label".to_string(), vec![format!("{}=true", MANAGED_LABEL)])]);
+    let opts = ListContainersOptionsBuilder::new().all(true).filters(&filters).build();
+    let containers = match tokio::time::timeout(API_TIMEOUT, d.list_containers(Some(opts))).await {
+        Ok(Ok(list)) => list,
+        _ => return,
     };
-    let opts = WaitContainerOptionsBuilder::new()
-        .condition("not-running")
-        .build();
-    let mut stream = docker.wait_container(container_id, Some(opts));
-    let _ = stream.next().await;
+    for container in containers {
+        let Some(id) = container.id else { continue };
+        let project = container.labels.as_ref().and_then(|l| l.get(PROJECT_LABEL).cloned()).unwrap_or_default();
+        warn!("Removing leftover container {} (project '{}') from a previous daemon run", id, project);
+        let rm = RemoveContainerOptionsBuilder::new().force(true).build();
+        let _ = tokio::time::timeout(API_TIMEOUT, d.remove_container(&id, Some(rm))).await;
+    }
 }
 
 fn extract_first_exposed_port(exposed_ports: Option<&[String]>) -> Option<u16> {
@@ -106,289 +167,309 @@ fn extract_first_exposed_port(exposed_ports: Option<&[String]>) -> Option<u16> {
     })
 }
 
-async fn pull_image(docker: &Docker, image: &str) -> Result<(), bollard::errors::Error> {
+async fn pull_image(d: &Docker, image: &str) -> Result<(), String> {
     let mut pull_builder = CreateImageOptionsBuilder::new().from_image(image);
     if !has_explicit_tag_or_digest(image) {
         pull_builder = pull_builder.tag("latest");
     }
-    let pull_opts = pull_builder.build();
-    docker
-        .create_image(Some(pull_opts), None, None)
-        .try_collect::<Vec<_>>()
-        .await
-        .map(|_| ())
+    let pull = d.create_image(Some(pull_builder.build()), None, None).try_collect::<Vec<_>>();
+    match tokio::time::timeout(PULL_TIMEOUT, pull).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("pull timed out after {}s", PULL_TIMEOUT.as_secs())),
+    }
+}
+
+async fn image_exists(d: &Docker, image: &str) -> bool {
+    matches!(tokio::time::timeout(API_TIMEOUT, d.inspect_image(image)).await, Ok(Ok(_)))
+}
+
+/// Makes sure the image is available according to the pull policy.
+async fn ensure_image(d: &Docker, image: &str, policy: PullPolicy) -> Result<(), std::io::Error> {
+    let present = image_exists(d, image).await;
+    let pull = match policy {
+        PullPolicy::Always => true,
+        PullPolicy::Missing => !present,
+        PullPolicy::Never => false,
+    };
+    if pull {
+        if let Err(e) = pull_image(d, image).await {
+            if !present {
+                return Err(std::io::Error::other(format!("Image '{}' could not be pulled: {}", image, e)));
+            }
+            warn!("Pull of '{}' failed ({}); using the local image", image, e);
+        }
+    } else if !present {
+        return Err(std::io::Error::other(format!("Image '{}' is not available locally (pull_policy: never)", image)));
+    }
+    Ok(())
 }
 
 /// Verifies Docker Engine is running and `image` exists locally (or can be pulled).
 /// Returns the first `ExposedPorts` port if declared in the image manifest.
 pub async fn verify_docker_and_image(image: &str) -> Result<Option<u16>, std::io::Error> {
-    let docker = connect_docker().await?;
-
-    let inspect = match docker.inspect_image(image).await {
-        Ok(info) => info,
-        Err(_) => {
-            if let Err(pull_err) = pull_image(&docker, image).await {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "Docker image '{}' not found locally and could not be pulled: {}",
-                        image, pull_err
-                    ),
-                ));
-            }
-            docker.inspect_image(image).await.map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("Docker image '{}' not found after pull: {}", image, e),
-                )
-            })?
-        }
-    };
-
-    let exposed = extract_first_exposed_port(
-        inspect
-            .config
-            .as_ref()
-            .and_then(|c| c.exposed_ports.as_deref()),
-    );
-    Ok(exposed)
+    let d = docker().await?;
+    ensure_image(d, image, PullPolicy::Missing).await?;
+    let inspect = tokio::time::timeout(API_TIMEOUT, d.inspect_image(image))
+        .await
+        .map_err(|_| std::io::Error::other("inspect timed out"))?
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, format!("Docker image '{}' not found: {}", image, e)))?;
+    Ok(extract_first_exposed_port(inspect.config.as_ref().and_then(|c| c.exposed_ports.as_deref())))
 }
 
 impl RunningContainer {
     pub async fn spawn(
         config: &ProjectConfig,
-        internal_port: u16,
+        port: Option<PortLease>,
         image_override: Option<&str>,
+        log: SharedLog,
     ) -> Result<Self, std::io::Error> {
-        let image = image_override
-            .or(config.image.as_deref())
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Project '{}' has type docker but no image specified", config.name),
-                )
-            })?;
+        let image = image_override.or(config.image.as_deref()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Project '{}' has type docker but no image specified", config.name),
+            )
+        })?;
 
-        let docker = connect_docker().await?;
+        let d = docker().await?;
+        ensure_image(d, image, config.pull_policy).await?;
 
-        let container_port = config.container_port.unwrap_or(config.port.unwrap_or(8000));
+        let internal_port = port.as_ref().map(PortLease::port);
+        let container_port = config.container_port.or(config.port).unwrap_or(8000);
         let ts = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        let container_name = format!("pyn-{}-{}-{}", config.name, internal_port, ts);
-
+        let container_name = format!("pyn-{}-{}", config.name, ts);
         info!(
-            "[{}] Preparing Docker container '{}' (Image: {}, Port: {}->{})",
+            "[{}] Starting container '{}' (image {}, port {:?} -> {})",
             config.name, container_name, image, internal_port, container_port
         );
 
-        // Attempt to pull latest image; if pull fails (e.g. local-only image or offline),
-        // verify whether the image exists in the local Docker cache.
-        if let Err(pull_err) = pull_image(&docker, image).await {
-            debug!(
-                "[{}] Image pull for '{}' failed ({}); checking local Docker image cache",
-                config.name, image, pull_err
-            );
-            if let Err(inspect_err) = docker.inspect_image(image).await {
-                return Err(std::io::Error::other(format!(
-                    "Image '{}' could not be pulled ({}) and was not found locally ({})",
-                    image, pull_err, inspect_err
-                )));
-            }
-        }
+        let mut env = config.resolved_env();
+        env.insert("PORT".to_string(), container_port.to_string());
 
-        // Merge environment: config.env_file + config.env + PORT
-        let mut final_env = HashMap::new();
-        if let Some(env_file_path) = &config.env_file {
-            for (k, v) in load_env_file(env_file_path) {
-                final_env.insert(k, v);
-            }
-        }
-        for (k, v) in &config.env {
-            final_env.insert(k.clone(), v.clone());
-        }
-        final_env.insert("PORT".to_string(), container_port.to_string());
+        let memory_limit = config
+            .max_memory_mb
+            .filter(|_| config.hard_memory_limit)
+            .map(|mb| (mb * 1024.0 * 1024.0) as i64);
+        let container_id = create_and_start(d, &container_name, image, config, internal_port, container_port, &env, memory_limit).await?;
+        info!("[{}] Container started (ID: {})", config.name, container_id);
+        log.lock().await.note(&format!("container {} started from {}", container_id, image)).await;
 
-        let container_id = Self::spawn_with_bollard(
-            &docker,
-            &container_name,
-            image,
-            internal_port,
-            container_port,
-            &final_env,
-            config.cmd.as_deref(),
-        )
-        .await?;
-
-        info!(
-            "[{}] Docker container started successfully (ID: {})",
-            config.name, container_id
-        );
-
-        // Stream container logs asynchronously into log_file so `pyn logs` works live
-        let log_task = if let Some(log_path) = config.log_file.clone() {
+        // Stream container output into the project log so `pyn logs` works live.
+        let log_task = {
             let cid = container_id.clone();
-            let proj_name = config.name.clone();
+            let log = log.clone();
             Some(tokio::spawn(async move {
-                if let Some(parent) = log_path.parent() {
-                    let _ = tokio::fs::create_dir_all(parent).await;
-                }
-                let mut file = match tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                    .await
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        warn!("[{}] Failed to open log file {:?}: {}", proj_name, log_path, e);
-                        return;
-                    }
-                };
-
-                let opts = LogsOptionsBuilder::new()
-                    .follow(true)
-                    .stdout(true)
-                    .stderr(true)
-                    .build();
-                let mut stream = docker.logs(&cid, Some(opts));
+                let opts = LogsOptionsBuilder::new().follow(true).stdout(true).stderr(true).build();
+                let mut stream = d.logs(&cid, Some(opts));
                 while let Some(item) = stream.next().await {
                     match item {
                         Ok(output) => {
-                            if file.write_all(output.as_ref()).await.is_err() {
-                                break;
+                            let mut log = log.lock().await;
+                            if let Err(e) = log.write(output.as_ref()).await {
+                                debug!("Container log write failed: {}", e);
                             }
                         }
                         Err(e) => {
-                            debug!("[{}] Container log stream ended: {}", proj_name, e);
+                            debug!("Container log stream for {} ended: {}", cid, e);
                             break;
                         }
                     }
                 }
             }))
-        } else {
-            None
         };
 
-        Ok(Self {
-            name: config.name.clone(),
-            container_id,
-            internal_port,
-            log_task,
-        })
-    }
-
-    async fn spawn_with_bollard(
-        docker: &Docker,
-        container_name: &str,
-        image: &str,
-        internal_port: u16,
-        container_port: u16,
-        env: &HashMap<String, String>,
-        cmd_override: Option<&str>,
-    ) -> Result<String, std::io::Error> {
-        // Ensure no stale container with this name exists
-        let rm_opts = RemoveContainerOptionsBuilder::new().force(true).build();
-        let _ = docker.remove_container(container_name, Some(rm_opts)).await;
-
-        let port_key = format!("{}/tcp", container_port);
-        let mut port_bindings = HashMap::new();
-        port_bindings.insert(
-            port_key.clone(),
-            Some(vec![PortBinding {
-                host_ip: Some("127.0.0.1".to_string()),
-                host_port: Some(internal_port.to_string()),
-            }]),
-        );
-
-        let env_vec: Vec<String> = env.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
-
-        let cmd_vec: Option<Vec<String>> = cmd_override
-            .map(|c| {
-                c.split_whitespace()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty());
-
-        let body = ContainerCreateBody {
-            image: Some(image.to_string()),
-            env: Some(env_vec),
-            cmd: cmd_vec,
-            exposed_ports: Some(vec![port_key]),
-            host_config: Some(HostConfig {
-                port_bindings: Some(port_bindings),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        let create_opts = CreateContainerOptionsBuilder::new()
-            .name(container_name)
-            .build();
-        let created = docker
-            .create_container(Some(create_opts), body)
-            .await
-            .map_err(|e| {
-                error!("Failed to create Docker container '{}': {}", container_name, e);
-                std::io::Error::other(format!("docker create_container failed: {}", e))
-            })?;
-
-        if let Err(e) = docker
-            .start_container(&created.id, None::<StartContainerOptions>)
-            .await
+        let (exit_tx, exit_rx) = watch::channel(false);
         {
-            error!("Failed to start Docker container '{}': {}", container_name, e);
-            let cleanup_opts = RemoveContainerOptionsBuilder::new().force(true).build();
-            let _ = docker.remove_container(&created.id, Some(cleanup_opts)).await;
-            return Err(std::io::Error::other(format!("docker start_container failed: {}", e)));
+            let cid = container_id.clone();
+            let name = config.name.clone();
+            tokio::spawn(async move {
+                wait_for_container_exit(&cid).await;
+                info!("[{}] Container {} is no longer running", name, cid);
+                log.lock().await.note(&format!("container {} stopped", cid)).await;
+                let _ = exit_tx.send(true);
+            });
         }
 
-        let short_id = created.id.chars().take(12).collect::<String>();
-        Ok(short_id)
+        Ok(Self { id: next_instance_id(), name: config.name.clone(), container_id, port, exit_rx, log_task })
+    }
+
+    pub fn internal_port(&self) -> Option<u16> {
+        self.port.as_ref().map(PortLease::port)
+    }
+
+    pub fn has_exited(&self) -> bool {
+        *self.exit_rx.borrow()
+    }
+
+    pub async fn wait_exit(&self) {
+        let mut rx = self.exit_rx.clone();
+        let _ = rx.wait_for(|exited| *exited).await;
     }
 
     pub async fn get_memory_mb(&self) -> Option<f64> {
         get_container_memory_mb(&self.container_id).await
     }
 
-    pub async fn terminate(&self, drain_secs: u64) {
-        info!(
-            "[{}] Draining Docker container {} for {}s before stopping...",
-            self.name, self.container_id, drain_secs
-        );
+    /// Immediate kill (`docker kill`), without waiting.
+    pub fn kill_tree(&self) {
+        if self.has_exited() {
+            return;
+        }
+        let cid = self.container_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Ok(d) = docker().await {
+                    let _ = tokio::time::timeout(API_TIMEOUT, d.kill_container(&cid, None::<KillContainerOptions>)).await;
+                }
+            });
+        }
+    }
 
+    /// `docker stop` (SIGTERM, then SIGKILL after `stop_timeout`) and remove.
+    pub async fn terminate(&self, stop_timeout: u64) {
+        info!("[{}] Stopping container {} (stop timeout {}s)", self.name, self.container_id, stop_timeout);
+        match docker().await {
+            Ok(d) => {
+                let stop_opts = StopContainerOptionsBuilder::new().t(stop_timeout.min(i32::MAX as u64) as i32).build();
+                let stop_budget = Duration::from_secs(stop_timeout) + API_TIMEOUT;
+                if let Err(e) = tokio::time::timeout(stop_budget, d.stop_container(&self.container_id, Some(stop_opts))).await {
+                    warn!("[{}] docker stop timed out ({}); killing", self.name, e);
+                    let _ = tokio::time::timeout(API_TIMEOUT, d.kill_container(&self.container_id, None::<KillContainerOptions>)).await;
+                }
+                let rm_opts = RemoveContainerOptionsBuilder::new().force(true).build();
+                if let Ok(Err(e)) = tokio::time::timeout(API_TIMEOUT, d.remove_container(&self.container_id, Some(rm_opts))).await {
+                    if !is_not_found(&e) {
+                        warn!("[{}] Could not remove container {}: {}", self.name, self.container_id, e);
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(10), self.wait_exit()).await;
+            }
+            Err(e) => warn!("[{}] Could not connect to Docker to stop container {}: {}", self.name, self.container_id, e),
+        }
         if let Some(handle) = &self.log_task {
             handle.abort();
         }
+    }
+}
 
-        match connect_docker().await {
-            Ok(docker) => {
-                let stop_opts = StopContainerOptionsBuilder::new()
-                    .t(drain_secs.min(i32::MAX as u64) as i32)
-                    .build();
-                let _ = docker.stop_container(&self.container_id, Some(stop_opts)).await;
+#[allow(clippy::too_many_arguments)]
+async fn create_and_start(
+    d: &Docker,
+    container_name: &str,
+    image: &str,
+    config: &ProjectConfig,
+    internal_port: Option<u16>,
+    container_port: u16,
+    env: &HashMap<String, String>,
+    memory_limit: Option<i64>,
+) -> Result<String, std::io::Error> {
+    let port_key = format!("{}/tcp", container_port);
+    let port_bindings = internal_port.map(|p| {
+        HashMap::from([(
+            port_key.clone(),
+            Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_string()), host_port: Some(p.to_string()) }]),
+        )])
+    });
 
-                let rm_opts = RemoveContainerOptionsBuilder::new().force(true).build();
-                let _ = docker.remove_container(&self.container_id, Some(rm_opts)).await;
-                debug!("[{}] Docker container {} stopped and removed", self.name, self.container_id);
+    let body = ContainerCreateBody {
+        image: Some(image.to_string()),
+        env: Some(env.iter().map(|(k, v)| format!("{}={}", k, v)).collect()),
+        cmd: config.cmd.as_deref().map(split_shell_args).filter(|v| !v.is_empty()),
+        exposed_ports: internal_port.map(|_| vec![port_key.clone()]),
+        labels: Some(HashMap::from([
+            (MANAGED_LABEL.to_string(), "true".to_string()),
+            (PROJECT_LABEL.to_string(), config.name.clone()),
+        ])),
+        host_config: Some(HostConfig {
+            port_bindings,
+            // tini as PID 1 inside the container: reaps zombies and forwards signals.
+            init: Some(true),
+            memory: memory_limit,
+            // Docker's own log copy must not grow without bound (PYN keeps the real log).
+            log_config: Some(HostConfigLogConfig {
+                typ: Some("json-file".to_string()),
+                config: Some(HashMap::from([
+                    ("max-size".to_string(), "10m".to_string()),
+                    ("max-file".to_string(), "3".to_string()),
+                ])),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let create_opts = CreateContainerOptionsBuilder::new().name(container_name).build();
+    let created = tokio::time::timeout(API_TIMEOUT, d.create_container(Some(create_opts), body))
+        .await
+        .map_err(|_| std::io::Error::other("docker create timed out"))?
+        .map_err(|e| {
+            error!("Failed to create container '{}': {}", container_name, e);
+            std::io::Error::other(format!("docker create_container failed: {}", e))
+        })?;
+
+    let started = tokio::time::timeout(API_TIMEOUT, d.start_container(&created.id, None::<StartContainerOptions>)).await;
+    if !matches!(started, Ok(Ok(()))) {
+        let reason = match started {
+            Ok(Err(e)) => e.to_string(),
+            _ => "timed out".to_string(),
+        };
+        error!("Failed to start container '{}': {}", container_name, reason);
+        let cleanup = RemoveContainerOptionsBuilder::new().force(true).build();
+        let _ = tokio::time::timeout(API_TIMEOUT, d.remove_container(&created.id, Some(cleanup))).await;
+        return Err(std::io::Error::other(format!("docker start_container failed: {}", reason)));
+    }
+
+    Ok(created.id.chars().take(12).collect())
+}
+
+pub(crate) fn split_shell_args(s: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped = false;
+
+    for c in s.chars() {
+        if escaped {
+            current.push(c);
+            escaped = false;
+        } else if c == '\\' && !in_single_quote {
+            escaped = true;
+        } else if c == '\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+        } else if c == '"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+        } else if c.is_whitespace() && !in_single_quote && !in_double_quote {
+            if !current.is_empty() {
+                args.push(current.clone());
+                current.clear();
             }
-            Err(e) => {
-                warn!(
-                    "[{}] Could not connect to Docker to terminate container {}: {}",
-                    self.name, self.container_id, e
-                );
-            }
+        } else {
+            current.push(c);
         }
     }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bollard::models::ContainerMemoryStats;
+
+    #[test]
+    fn test_split_shell_args() {
+        let args = split_shell_args("python -c \"import sys; print('hello')\" --port 8080");
+        assert_eq!(args, vec!["python", "-c", "import sys; print('hello')", "--port", "8080"]);
+
+        let single = split_shell_args("app --msg 'hello world'");
+        assert_eq!(single, vec!["app", "--msg", "hello world"]);
+    }
 
     #[test]
     fn test_has_explicit_tag_or_digest() {

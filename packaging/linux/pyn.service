@@ -1,0 +1,32 @@
+# systemd unit for the PYN daemon.
+#   sudo cp target/release/pyn /usr/local/bin/pyn
+#   sudo cp packaging/linux/pyn.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pyn
+[Unit]
+Description=PYN - Process You Need (process manager and zero-downtime proxy)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pyn daemon
+Restart=on-failure
+RestartSec=5
+
+# On stop, SIGTERM goes to PYN only: it drains and stops every app itself (within shutdown_timeout,
+# default 90s). Anything still left in the service's cgroup after TimeoutStopSec is SIGKILLed by systemd,
+# so no app process can outlive the service.
+KillMode=mixed
+TimeoutStopSec=120
+
+# Two sockets per proxied connection.
+LimitNOFILE=65536
+
+# /etc/pyn (config), /var/lib/pyn (data, 0700), /var/log/pyn (logs)
+ConfigurationDirectory=pyn
+StateDirectory=pyn
+StateDirectoryMode=0700
+LogsDirectory=pyn
+
+[Install]
+WantedBy=multi-user.target

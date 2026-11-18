@@ -193,11 +193,21 @@ enum ShellType {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
-        .init();
-
     let cli = Cli::parse();
+
+    // The daemon logs to stdout and a rotated file; CLI commands log to the console only.
+    let _log_guard = match cli.command {
+        Commands::Daemon => pyn_daemon::init_daemon_logging(),
+        // The service entry point sets up the daemon logging itself.
+        #[cfg(windows)]
+        Commands::Service => None,
+        _ => {
+            tracing_subscriber::fmt()
+                .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+                .init();
+            None
+        }
+    };
 
     match cli.command {
         Commands::Daemon => {
@@ -213,7 +223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             });
 
-            let log_file = get_default_log_dir().join(format!("{}.log", target_name));
+            let log_file = resolve_log_file(&target_name);
             if !log_file.exists() {
                 eprintln!(
                     "{} No log file found for project '{}' at {:?}",
@@ -226,48 +236,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             println!(
                 "{}",
-                format!("{} Logs for '{}' ──────────────────────────────────────────", "●".red().bold(), target_name).bold()
+                format!("{} Logs for '{}' ({:?}) ──────────────────────────", "●".red().bold(), target_name, log_file).bold()
             );
 
-            let content = std::fs::read_to_string(&log_file).unwrap_or_default();
-            let all_lines: Vec<&str> = content.lines().collect();
-            let start_idx = if all_lines.len() > lines {
-                all_lines.len() - lines
-            } else {
-                0
-            };
-
-            for line in &all_lines[start_idx..] {
-                println!("{}", line);
+            // Only the end of the file is read, however large it is.
+            match pyn_core::tail_lines(&log_file, lines, 16 * 1024 * 1024) {
+                Ok(text) if !text.is_empty() => println!("{}", text),
+                Ok(_) => {}
+                Err(e) => eprintln!("Error reading log: {}", e),
             }
 
             if follow {
-                use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader, SeekFrom};
-                let mut file = match tokio::fs::File::open(&log_file).await {
-                    Ok(f) => f,
-                    Err(e) => {
-                        eprintln!("Error opening log file: {}", e);
-                        return Ok(());
-                    }
-                };
-                let _ = file.seek(SeekFrom::End(0)).await;
-                let mut reader = BufReader::new(file);
-
-                loop {
-                    let mut line = String::new();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) => {
-                            tokio::time::sleep(Duration::from_millis(300)).await;
-                        }
-                        Ok(_) => {
-                            print!("{}", line);
-                        }
-                        Err(e) => {
-                            eprintln!("Error reading log: {}", e);
-                            break;
-                        }
-                    }
-                }
+                follow_log(&log_file).await;
             }
         }
         Commands::List { project } => {
@@ -605,7 +585,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 proj_cfg.log_file = Some(get_default_log_dir().join(format!("{}.log", proj_cfg.name)));
             }
 
-            let pub_port = proj_cfg.port.unwrap_or(3000);
+            let pub_port = proj_cfg.port.map(|p| p.to_string()).unwrap_or_else(|| "none (worker)".to_string());
             let save_path = save_and_register_project(&proj_cfg, &host, ipc_port, token.as_deref())?;
             println!(
                 "{} Added {} project '{}' on public port :{}\n  Saved to: {:?}\n  Status: {}  (run {} to go live)",
@@ -857,7 +837,12 @@ fn install_completion(shell: ShellType) -> Result<(), Box<dyn std::error::Error>
                     docs.join("PowerShell").join("Microsoft.PowerShell_profile.ps1"),
                 ];
 
-                let hook = "\nif (Get-Command pyn -ErrorAction SilentlyContinue) { pyn completion powershell | Out-String | Invoke-Expression } elseif (Test-Path 'C:\\pyn\\pyn.exe') { & 'C:\\pyn\\pyn.exe' completion powershell | Out-String | Invoke-Expression }\n";
+                let pyn_exe = pyn_core::get_pyn_root().join("pyn.exe");
+                let pyn_exe_str = pyn_exe.to_string_lossy();
+                let hook = format!(
+                    "\nif (Get-Command pyn -ErrorAction SilentlyContinue) {{ pyn completion powershell | Out-String | Invoke-Expression }} elseif (Test-Path '{}') {{ & '{}' completion powershell | Out-String | Invoke-Expression }}\n",
+                    pyn_exe_str, pyn_exe_str
+                );
                 let mut installed_any = false;
 
                 for path in &profile_targets {
@@ -867,7 +852,7 @@ fn install_completion(shell: ShellType) -> Result<(), Box<dyn std::error::Error>
                     let existing = std::fs::read_to_string(path).unwrap_or_default();
                     if !existing.contains("pyn completion") {
                         let mut new_content = existing;
-                        new_content.push_str(hook);
+                        new_content.push_str(&hook);
                         if std::fs::write(path, new_content).is_ok() {
                             println!("{} Installed completion hook in {:?}", "✓".green().bold(), path);
                             installed_any = true;
@@ -942,6 +927,10 @@ fn print_completion(shell: ShellType) {
         .map(|s| s.get_name().to_string())
         .collect();
 
+    let reg_path = pyn_core::get_pyn_data_dir().join("registered.json");
+    let reg_path_display = reg_path.to_string_lossy();
+    let reg_path_forward = reg_path_display.replace('\\', "/");
+
     match shell {
         ShellType::Powershell => {
             let sc_array = subcommands
@@ -976,7 +965,7 @@ r#"Register-ArgumentCompleter -Native -CommandName pyn -ScriptBlock {{
 
     # 2. Dynamic Project name completion for project commands
     if ($subcommand -in @('start', 'stop', 'restart', 'logs', 'log', 'remove', 'rm', 'list', 'info', 'config')) {{
-        $regPath = "C:\pyn\data\registered.json"
+        $regPath = "{reg_path}"
         if (-not (Test-Path $regPath)) {{
             $regPath = "$env:LOCALAPPDATA\pyn\data\registered.json"
         }}
@@ -1004,14 +993,15 @@ r#"Register-ArgumentCompleter -Native -CommandName pyn -ScriptBlock {{
         return
     }}
 }}"#,
-                subcommands = sc_array
+                subcommands = sc_array,
+                reg_path = reg_path_display
             );
         }
         ShellType::Fish => {
             let sc_str = subcommands.join(" ");
             println!(
 r#"function __pyn_projects
-    set -l reg_files "C:/pyn/data/registered.json" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json"
+    set -l reg_files "{reg_path_forward}" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json"
     for f in $reg_files
         if test -f "$f"
             cat "$f" 2>/dev/null | grep -o '"[^"]*":' | tr -d '":'
@@ -1028,7 +1018,8 @@ complete -c pyn -n "__fish_seen_subcommand_from restart" -s f -l force -d "Force
 complete -c pyn -n "__fish_seen_subcommand_from logs log" -s n -l lines -d "Number of lines"
 complete -c pyn -n "__fish_seen_subcommand_from logs log" -s f -l follow -d "Follow live log stream"
 "#,
-                subcommands = sc_str
+                subcommands = sc_str,
+                reg_path_forward = reg_path_forward
             );
         }
         ShellType::Bash => {
@@ -1047,7 +1038,7 @@ r#"_pyn_completions() {{
 
     case "$subcmd" in
         start|stop|restart|logs|log|remove|rm|list|info|config)
-            local reg_files=("C:/pyn/data/registered.json" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json")
+            local reg_files=("{reg_path_forward}" "$HOME/.local/share/pyn/data/registered.json" "/var/lib/pyn/registered.json" "$LOCALAPPDATA/pyn/data/registered.json")
             local projects=""
             for f in "${{reg_files[@]}}"; do
                 if [ -f "$f" ]; then
@@ -1062,7 +1053,8 @@ r#"_pyn_completions() {{
 }}
 complete -F _pyn_completions pyn
 "#,
-                subcommands = sc_str
+                subcommands = sc_str,
+                reg_path_forward = reg_path_forward
             );
         }
         ShellType::Zsh => {
@@ -1078,6 +1070,12 @@ fn save_and_register_project(
     ipc_port: u16,
     token: Option<&str>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if !pyn_core::is_valid_project_name(&proj_cfg.name) {
+        return Err(format!(
+            "Invalid project name '{}': must be alphanumeric, underscores, or hyphens (1-100 chars, no path characters)",
+            proj_cfg.name
+        ).into());
+    }
     let projects_dir = get_pyn_projects_dir();
     fs::create_dir_all(&projects_dir)?;
     let save_path = projects_dir.join(format!("{}.yaml", proj_cfg.name));
@@ -1130,7 +1128,8 @@ fn fetch_all_project_names(host: &str, port: u16, token: Option<&str>) -> Vec<St
 
 async fn start_by_name(name: &str, host: &str, port: u16, token: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", format!("{} Starting project '{}'...", "●".red().bold(), name).cyan());
-    match ipc_call(host, port, "POST", "/start", token, Some(&json!({"project": name})), 45) {
+    let timeout = lifecycle_timeout(name, host, port, token);
+    match ipc_call(host, port, "POST", "/start", token, Some(&json!({"project": name})), timeout) {
         Ok(_) => {
             println!("{} Project '{}' started and healthy", "✓".green().bold(), name);
             Ok(())
@@ -1144,7 +1143,8 @@ async fn start_by_name(name: &str, host: &str, port: u16, token: Option<&str>) -
 
 fn stop_by_name(name: &str, host: &str, port: u16, token: Option<&str>) {
     println!("{}", format!("{} Stopping project '{}'...", "●".red().bold(), name).yellow());
-    match ipc_call(host, port, "POST", "/stop", token, Some(&json!({"project": name})), 30) {
+    let timeout = lifecycle_timeout(name, host, port, token);
+    match ipc_call(host, port, "POST", "/stop", token, Some(&json!({"project": name})), timeout) {
         Ok(_) => println!("{} Stopped project '{}'", "✓".green().bold(), name),
         Err(e) => {
             eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e);
@@ -1176,7 +1176,8 @@ fn restart_by_name(
     }
     let body = serde_json::Value::Object(body_map);
 
-    match ipc_call(host, port, "POST", "/restart", token, Some(&body), 60) {
+    let timeout = lifecycle_timeout(name, host, port, token);
+    match ipc_call(host, port, "POST", "/restart", token, Some(&body), timeout) {
         Ok(_) => println!("{} Project '{}' restarted successfully", "✓".green().bold(), name.bold()),
         Err(e) => {
             eprintln!("{} {}", "[pyn] DEPLOYMENT FAILED:".red().bold(), e);
@@ -1383,40 +1384,134 @@ fn detect_current_project_name() -> Option<String> {
     None
 }
 
-/// Daemon on Demand: probes IPC. If daemon is offline, automatically spawns it in the background.
-async fn ensure_daemon_running() -> Result<(String, u16, Option<String>), Box<dyn std::error::Error>> {
-    let cfg_path = get_default_config_path();
-    let cfg = PynConfig::load_from_file(cfg_path).unwrap_or_default();
+/// Log file of a project: its configured `log_file` (asked from the daemon if it is running),
+/// otherwise the default location.
+fn resolve_log_file(project: &str) -> PathBuf {
+    let cfg = PynConfig::load_from_file(get_default_config_path()).unwrap_or_default();
     let token = get_or_create_auth_token().ok();
+    if let Ok(info) = ipc_call(&cfg.ipc_host, cfg.ipc_port, "POST", "/info", token.as_deref(), Some(&json!({"project": project})), 2) {
+        if let Some(path) = info["config"]["log_file"].as_str() {
+            return PathBuf::from(path);
+        }
+    }
+    pyn_core::get_project_log_path(project)
+}
 
-    // Check if daemon is already responding
-    if ipc_call(&cfg.ipc_host, cfg.ipc_port, "GET", "/status", token.as_deref(), None, 1).is_ok() {
+/// Prints new lines as they are written; follows the file across rotation and truncation.
+async fn follow_log(path: &Path) {
+    use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader, SeekFrom};
+
+    let open_at_end = |path: PathBuf| async move {
+        let mut file = tokio::fs::File::open(&path).await.ok()?;
+        let pos = file.seek(SeekFrom::End(0)).await.ok()?;
+        Some((BufReader::new(file), pos))
+    };
+    let Some((mut reader, mut pos)) = open_at_end(path.to_path_buf()).await else {
+        eprintln!("Error opening log file {:?}", path);
+        return;
+    };
+
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line).await {
+            Ok(0) => {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                // Rotated (new, smaller file) or truncated: start reading the new file from the top.
+                let current_len = tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
+                if current_len < pos {
+                    match tokio::fs::File::open(path).await {
+                        Ok(file) => {
+                            reader = BufReader::new(file);
+                            pos = 0;
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            }
+            Ok(n) => {
+                pos += n as u64;
+                print!("{}", line);
+            }
+            Err(e) => {
+                eprintln!("Error reading log: {}", e);
+                break;
+            }
+        }
+    }
+}
+
+/// Seconds a start/restart/stop may take on the daemon side, from the project's own settings
+/// (hooks + startup + drain + stop), so the CLI never reports a failure while the daemon is still working.
+fn lifecycle_timeout(name: &str, host: &str, port: u16, token: Option<&str>) -> u64 {
+    match ipc_call(host, port, "POST", "/info", token, Some(&json!({"project": name})), 5) {
+        Ok(info) => {
+            let cfg = &info["config"];
+            let secs = |key: &str, default: u64| cfg[key].as_u64().unwrap_or(default);
+            let hooks = if cfg["pre_start"].is_string() { secs("hook_timeout", 600) } else { 0 };
+            hooks + secs("startup_timeout", 120) + secs("drain_timeout", 30) + secs("stop_timeout", 10) + 30
+        }
+        Err(_) => 900,
+    }
+}
+
+/// Daemon on demand: if nothing listens on the IPC port, start `pyn daemon` fully detached.
+/// A daemon that is busy (but listening) is never duplicated.
+async fn ensure_daemon_running() -> Result<(String, u16, Option<String>), Box<dyn std::error::Error>> {
+    let cfg = PynConfig::load_from_file(get_default_config_path()).unwrap_or_default();
+    let token = match get_or_create_auth_token() {
+        Ok(token) => Some(token),
+        Err(e) => {
+            eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e);
+            std::process::exit(1);
+        }
+    };
+
+    let addr = format!("{}:{}", cfg.ipc_host, cfg.ipc_port);
+    let listening = || {
+        addr.parse()
+            .ok()
+            .is_some_and(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(500)).is_ok())
+    };
+    if listening() {
         return Ok((cfg.ipc_host, cfg.ipc_port, token));
     }
 
-    // Otherwise, silently wake daemon on demand
-    let current_exe = env::current_exe()?;
-    let mut cmd = StdCommand::new(current_exe);
-    cmd.arg("daemon");
-
+    let mut cmd = StdCommand::new(env::current_exe()?);
+    cmd.arg("daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group: Ctrl-C or closing this terminal does not reach the daemon.
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW = 0x08000000
-        cmd.creation_flags(0x08000000);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    if let Err(e) = cmd.spawn() {
+        eprintln!("{} Could not start the PYN daemon: {}", "[pyn] ERROR:".red().bold(), e);
+        std::process::exit(1);
     }
 
-    let _ = cmd.spawn();
-
-    // Wait up to 2.5s for daemon to be ready
     let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_millis(2500) {
+    while start.elapsed() < Duration::from_secs(5) {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        if ipc_call(&cfg.ipc_host, cfg.ipc_port, "GET", "/status", token.as_deref(), None, 1).is_ok() {
+        if listening() {
             return Ok((cfg.ipc_host, cfg.ipc_port, token));
         }
     }
-
+    eprintln!(
+        "{} The PYN daemon did not start. See {:?}",
+        "[pyn] WARNING:".yellow().bold(),
+        pyn_core::get_default_log_dir()
+    );
     Ok((cfg.ipc_host, cfg.ipc_port, token))
 }
 
