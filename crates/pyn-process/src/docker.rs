@@ -472,6 +472,15 @@ mod tests {
     }
 
     #[test]
+    fn test_split_shell_args() {
+        let args = split_shell_args("python -c \"import sys; print('hello')\" --port 8080");
+        assert_eq!(args, vec!["python", "-c", "import sys; print('hello')", "--port", "8080"]);
+
+        let single = split_shell_args("app --msg 'hello world'");
+        assert_eq!(single, vec!["app", "--msg", "hello world"]);
+    }
+
+    #[test]
     fn test_has_explicit_tag_or_digest() {
         assert!(!has_explicit_tag_or_digest("nginx"));
         assert!(!has_explicit_tag_or_digest("localhost:5000/myuser/api"));

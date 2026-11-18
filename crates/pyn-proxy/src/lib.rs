@@ -50,6 +50,7 @@ impl ProjectProxy {
         let addr: SocketAddr = format!("{}:{}", settings.bind_host, public_port)
             .parse()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let listener = TcpListener::bind(addr).await?;
         info!("Proxy listening on {}", addr);
 

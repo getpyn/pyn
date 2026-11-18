@@ -127,8 +127,10 @@ projects:
 2. The installer automatically registers PYN as a native background Windows Service (`pyn.exe service`).
 
 To manage the service manually from an elevated terminal (`sc.exe stop pyn` drains all active processes cleanly and preserves their running state for the next start):
+To manage the service manually from an elevated terminal (`sc.exe stop pyn` drains all active processes cleanly and preserves their running state for the next start):
 ```powershell
 sc.exe start pyn     # Start daemon service
+sc.exe stop pyn      # Gracefully stop daemon service
 sc.exe stop pyn      # Gracefully stop daemon service
 ```
 
@@ -170,20 +172,54 @@ All CLI commands communicate with the local background daemon over an HMAC-authe
 | `pyn config [project] [-e]` | View global project configs or open them directly in your editor/folder browser (`--edit`). |
 | `pyn logs [project]` | View or stream stdout and stderr logs (`-n <lines>`, `-f` to follow). |
 | `pyn init [-f]` | Optional: generate a starter `pyn.yaml` template in the current directory. |
+| `pyn add [target]` | Auto-detect bare-metal app in directory (ignores `Dockerfile`), load explicit YAML/Compose file, or pass `--port` / `--cmd`. Saves globally as `STOPPED`. |
+| `pyn add <image> --docker` | Verify Docker Engine & image (inspect/pull), auto-detect `ExposedPorts`, and register container (`--port`, `--container-port`, `--name`). |
+| `pyn remove [project]` | Unregister a project (or current folder), close proxy listeners, purge global YAML & state (alias `pyn rm`). |
+| `pyn start [project] [--all]` | Start one registered project (or current folder) or all registered projects (`--all`). |
+| `pyn stop [project] [--all]` | Gracefully stop one running project (or current folder) or all projects (`--all`) with connection draining. |
+| `pyn restart [project] [--all]` | Zero-downtime hot-swap with automatic failure rollback (`-f` force, `--image <tag>` container swap). |
+| `pyn info [project]` | Show complete configuration and live runtime details (automatically masks `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `KEY`, `AUTH` env vars). |
+| `pyn config [project] [-e]` | View global project configs or open them directly in your editor/folder browser (`--edit`). |
+| `pyn logs [project]` | View or stream stdout and stderr logs (`-n <lines>`, `-f` to follow). |
+| `pyn init [-f]` | Optional: generate a starter `pyn.yaml` template in the current directory. |
 | `pyn daemon` | Run the PYN daemon in foreground (for container PID 1 or debugging). |
+| `pyn service` | Windows Service entry point invoked by the Service Control Manager. |
+| `pyn completion [shell] [--install]` | Generate or install shell tab completion (`powershell`, `bash`, `zsh`, `fish`). |
 | `pyn service` | Windows Service entry point invoked by the Service Control Manager. |
 | `pyn completion [shell] [--install]` | Generate or install shell tab completion (`powershell`, `bash`, `zsh`, `fish`). |
 
 ### Understanding `pyn add` Workflows
+### Understanding `pyn add` Workflows
 
+1. **Bare-Metal (Zero Config Files in Repo)**:
 1. **Bare-Metal (Zero Config Files in Repo)**:
    ```bash
    cd C:\projects\my-api
    pyn add --port 8000                              # Auto-detects Node/Python/Go/Rust/Static (ignores Dockerfile)
    pyn add --name api --port 8000 --cmd "node server.js"
    pyn start api                                    # Makes it live
+   cd C:\projects\my-api
+   pyn add --port 8000                              # Auto-detects Node/Python/Go/Rust/Static (ignores Dockerfile)
+   pyn add --name api --port 8000 --cmd "node server.js"
+   pyn start api                                    # Makes it live
    ```
 
+2. **Docker Containers (Explicit `--docker`, Untouched Dockerfile)**:
+   ```bash
+   pyn add myuser/frontend:latest --docker --port 3000
+   pyn add myuser/backend:latest --docker --port 8000 --container-port 8080 --name backend
+   pyn start --all
+   ```
+   To deploy a new image tag with zero downtime:
+   ```bash
+   pyn restart backend --image myuser/backend:v2
+   ```
+
+3. **Explicit Directory / Compose File**:
+   ```bash
+   pyn add .                                        # Auto-detects current folder and saves globally
+   pyn add docker-compose.yml                       # Registers compose services explicitly
+   ```
 2. **Docker Containers (Explicit `--docker`, Untouched Dockerfile)**:
    ```bash
    pyn add myuser/frontend:latest --docker --port 3000

@@ -6,6 +6,7 @@ use pyn_ipc::ipc_call;
 use pyn_process::ProjectStatusDto;
 use serde_json::json;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 enum GuiAction {
@@ -23,7 +24,24 @@ enum GuiEvent {
     AddError(String),
 }
 
+enum GuiAction {
+    Trigger { endpoint: String, project: String },
+    PollStatus,
+    AddAndStart { config: Box<ProjectConfig> },
+}
+
+enum GuiEvent {
+    StatusUpdate {
+        connected: bool,
+        projects: Vec<ProjectStatusDto>,
+    },
+    AddSuccess,
+    AddError(String),
+}
+
 pub struct PynGuiApp {
+    action_tx: Sender<GuiAction>,
+    event_rx: Receiver<GuiEvent>,
     action_tx: Sender<GuiAction>,
     event_rx: Receiver<GuiEvent>,
     projects: Vec<ProjectStatusDto>,
@@ -171,7 +189,7 @@ impl PynGuiApp {
             form_error: None,
         };
 
-        app.poll_status();
+        let _ = app.action_tx.send(GuiAction::PollStatus);
         app
     }
 
@@ -193,6 +211,24 @@ fn paint_status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
 
 impl eframe::App for PynGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Drain incoming background events (non-blocking)
+        while let Ok(event) = self.event_rx.try_recv() {
+            match event {
+                GuiEvent::StatusUpdate { connected, projects } => {
+                    self.daemon_connected = connected;
+                    self.projects = projects;
+                }
+                GuiEvent::AddSuccess => {
+                    self.show_add_modal = false;
+                    self.form_name.clear();
+                    self.form_error = None;
+                }
+                GuiEvent::AddError(err) => {
+                    self.form_error = Some(err);
+                }
+            }
+        }
+
         // Drain incoming background events (non-blocking)
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
@@ -271,6 +307,7 @@ impl eframe::App for PynGuiApp {
                     });
                 } else {
                     let action_tx = self.action_tx.clone();
+                    let action_tx = self.action_tx.clone();
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         render_project_table(
                             ui,
@@ -278,6 +315,10 @@ impl eframe::App for PynGuiApp {
                             &mut self.active_health_modal,
                             &mut self.active_logs_modal,
                             |endpoint, name| {
+                                let _ = action_tx.send(GuiAction::Trigger {
+                                    endpoint: endpoint.to_string(),
+                                    project: name.to_string(),
+                                });
                                 let _ = action_tx.send(GuiAction::Trigger {
                                     endpoint: endpoint.to_string(),
                                     project: name.to_string(),

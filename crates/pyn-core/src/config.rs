@@ -565,6 +565,19 @@ pub fn is_valid_project_name(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+pub fn is_valid_project_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 100 {
+        return false;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+        return false;
+    }
+    trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 pub fn load_env_file<P: AsRef<Path>>(filepath: P) -> HashMap<String, String> {
     let mut env_vars = HashMap::new();
     let content = match fs::read_to_string(filepath) {
