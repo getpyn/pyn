@@ -176,6 +176,13 @@ pub struct PynConfig {
     /// Upper bound for a full daemon shutdown; whatever is still running afterwards is force-killed.
     #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout: u64,
+    /// Projects without their own `max_memory_mb` get a warning (never a restart) when one app's whole
+    /// process tree uses more than this percentage of the machine's RAM. 0 turns it off.
+    #[serde(default = "default_memory_warn_percent")]
+    pub default_memory_warn_percent: f64,
+    /// Warn when an app's memory keeps rising over this many minutes (a likely leak). 0 turns it off.
+    #[serde(default = "default_memory_leak_window_minutes")]
+    pub memory_leak_window_minutes: u64,
 }
 
 fn default_log_dir() -> PathBuf { get_default_log_dir() }
@@ -186,6 +193,8 @@ fn default_internal_end() -> u16 { 19999 }
 fn default_proxy_bind_host() -> String { "0.0.0.0".to_string() }
 fn default_proxy_idle_timeout() -> u64 { 300 }
 fn default_shutdown_timeout() -> u64 { 90 }
+fn default_memory_warn_percent() -> f64 { 25.0 }
+fn default_memory_leak_window_minutes() -> u64 { 60 }
 
 impl Default for PynConfig {
     fn default() -> Self {
@@ -199,6 +208,8 @@ impl Default for PynConfig {
             proxy_bind_host: default_proxy_bind_host(),
             proxy_idle_timeout: default_proxy_idle_timeout(),
             shutdown_timeout: default_shutdown_timeout(),
+            default_memory_warn_percent: default_memory_warn_percent(),
+            memory_leak_window_minutes: default_memory_leak_window_minutes(),
         }
     }
 }
@@ -233,6 +244,15 @@ impl PynConfig {
             ));
             self.internal_port_range_start = default_internal_start();
             self.internal_port_range_end = default_internal_end();
+        }
+        let warn = self.default_memory_warn_percent;
+        if !(0.0..=100.0).contains(&warn) {
+            problems.push(format!(
+                "default_memory_warn_percent {} must be between 0 and 100; using {}",
+                warn,
+                default_memory_warn_percent()
+            ));
+            self.default_memory_warn_percent = default_memory_warn_percent();
         }
         let reserved = self.reserved_ports();
         if reserved.in_internal_range(self.ipc_port) {
@@ -850,6 +870,21 @@ projects:
         let problems = cfg.validate_and_normalize();
         assert_eq!(cfg.projects.keys().collect::<Vec<_>>(), vec!["fine"]);
         assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn memory_alerts_default_on_and_bad_values_are_reset() {
+        let mut cfg: PynConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(cfg.default_memory_warn_percent, 25.0);
+        assert_eq!(cfg.memory_leak_window_minutes, 60);
+        assert!(cfg.validate_and_normalize().is_empty());
+
+        let mut off: PynConfig = serde_yaml::from_str("default_memory_warn_percent: 0\nmemory_leak_window_minutes: 0\n").unwrap();
+        assert!(off.validate_and_normalize().is_empty(), "0 turns both off");
+
+        cfg.default_memory_warn_percent = 250.0;
+        assert_eq!(cfg.validate_and_normalize().len(), 1);
+        assert_eq!(cfg.default_memory_warn_percent, 25.0);
     }
 
     #[test]

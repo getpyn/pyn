@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 const LIFECYCLE_TIMEOUT_SECS: u64 = 900;
 /// Without new data, redraw only as often as the status is polled.
 const IDLE_REPAINT: Duration = Duration::from_millis(1500);
+/// Warn-only memory alerts (GitHub-dark "attention" amber, matching the dashboard palette).
+const ALERT_AMBER: Color32 = Color32::from_rgb(210, 153, 34);
 
 #[derive(Clone)]
 struct IpcTarget {
@@ -367,6 +369,12 @@ impl eframe::App for PynGuiApp {
                             }
                             ui.end_row();
 
+                            if let Some(alert) = &modal_proj.memory_alert {
+                                ui.label(RichText::new("Memory Alert").color(Color32::from_rgb(139, 148, 158)));
+                                ui.label(RichText::new(alert).color(ALERT_AMBER));
+                                ui.end_row();
+                            }
+
                             ui.label(RichText::new("Process ID").color(Color32::from_rgb(139, 148, 158)));
                             let pid_str = modal_proj.pid.map(|p| p.to_string()).or(modal_proj.container_id).unwrap_or_else(|| "—".to_string());
                             ui.label(RichText::new(pid_str).monospace().color(Color32::WHITE));
@@ -631,9 +639,17 @@ fn render_project_table<F>(
                     ui.label(RichText::new("—").color(Color32::from_rgb(72, 79, 88)));
                 }
 
-                // Memory
+                // Memory (amber with the alert as tooltip when PYN flags it)
                 if let Some(mem) = proj.memory_mb {
-                    ui.label(RichText::new(format!("{:.1} MB", mem)).monospace());
+                    match &proj.memory_alert {
+                        Some(alert) => {
+                            ui.label(RichText::new(format!("{:.1} MB ⚠", mem)).monospace().color(ALERT_AMBER).strong())
+                                .on_hover_text(alert);
+                        }
+                        None => {
+                            ui.label(RichText::new(format!("{:.1} MB", mem)).monospace());
+                        }
+                    }
                 } else {
                     ui.label(RichText::new("—").color(Color32::from_rgb(72, 79, 88)));
                 }

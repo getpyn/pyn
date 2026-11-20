@@ -14,6 +14,7 @@ use pyn_core::{
 use pyn_proxy::ProxyManager;
 
 use crate::docker::RunningContainer;
+use crate::memory_alerts::{AlertSettings, MemoryAlerts, Sample};
 use crate::proc_table::ProcTable;
 use crate::runner::{run_hook, RunningProcess};
 
@@ -129,6 +130,8 @@ struct Runtime {
     memory_warned_at: Option<Instant>,
     /// A crash-recovery loop is running for this project; a second one would double-count attempts.
     recovering: bool,
+    /// Warn-only alerts: high share of RAM without a limit, steady growth (possible leak).
+    memory_alerts: MemoryAlerts,
 }
 
 impl Runtime {
@@ -141,6 +144,7 @@ impl Runtime {
             restart_count: 0,
             crash_count: 0,
             recovering: false,
+            memory_alerts: MemoryAlerts::default(),
             last_memory_mb: None,
             last_health_latency_ms: None,
             last_health_status: None,
@@ -184,6 +188,7 @@ pub struct Supervisor {
     log_dir: PathBuf,
     /// Daemon-owned ports (IPC, internal range) that no project may claim as its public port.
     reserved_ports: ReservedPorts,
+    alert_settings: AlertSettings,
     projects: RwLock<HashMap<String, Arc<Slot>>>,
     port_allocator: PortAllocator,
     proxy_manager: Arc<ProxyManager>,
@@ -204,6 +209,7 @@ impl Supervisor {
         state_manager: Arc<StateManager>,
     ) -> Self {
         let reserved_ports = config.reserved_ports();
+        let alert_settings = AlertSettings::new(config.default_memory_warn_percent, config.memory_leak_window_minutes);
         let mut map = HashMap::new();
         for (name, p_cfg) in config.projects {
             if let Some(port) = p_cfg.port.filter(|_| p_cfg.proxy) {
@@ -214,6 +220,7 @@ impl Supervisor {
         Self {
             log_dir: config.log_dir,
             reserved_ports,
+            alert_settings,
             projects: RwLock::new(map),
             port_allocator,
             proxy_manager,
@@ -443,6 +450,7 @@ impl Supervisor {
             rt.last_memory_mb = None;
             rt.health_failures = 0;
             rt.last_error = None;
+            rt.memory_alerts.clear();
             old
         };
         self.spawn_exit_watcher(name, Arc::clone(instance));
@@ -847,15 +855,15 @@ impl Supervisor {
         let instances: Vec<Arc<ProjectInstance>> = running.iter().map(|(_, _, i)| Arc::clone(i)).collect();
         let system = Arc::clone(&self.system);
         let measured = tokio::task::spawn_blocking(move || {
-            let available_mb = {
+            let (available_mb, total_mb) = {
                 let mut sys = system.lock().unwrap_or_else(|p| p.into_inner());
                 sys.refresh_memory();
-                sys.available_memory() as f64 / BYTES_PER_MB
+                (sys.available_memory() as f64 / BYTES_PER_MB, sys.total_memory() as f64 / BYTES_PER_MB)
             };
-            (measure_process_trees(&instances), available_mb)
+            (measure_process_trees(&instances), available_mb, total_mb)
         })
         .await;
-        let Ok((process_mb, available_mb)) = measured else { return };
+        let Ok((process_mb, available_mb, total_mb)) = measured else { return };
 
         for ((name, slot, instance), process_mb) in running.into_iter().zip(process_mb) {
             let memory_mb = match &*instance {
@@ -864,14 +872,20 @@ impl Supervisor {
             };
             let Some(memory_mb) = memory_mb else { continue };
 
-            let action = {
+            let (action, alert) = {
                 let mut rt = slot.rt();
                 if rt.instance.as_ref().map(|i| i.id()) != Some(instance.id()) {
                     continue;
                 }
                 rt.last_memory_mb = Some(memory_mb);
-                memory_action(&mut rt, memory_mb, available_mb)
+                let (limit, warning_threshold) = (rt.config.max_memory_mb, rt.config.warning_threshold);
+                let sample = Sample { instance_id: instance.id(), memory_mb, total_ram_mb: total_mb, now: Instant::now() };
+                let alert = rt.memory_alerts.update(&self.alert_settings, sample, limit, warning_threshold);
+                (memory_action(&mut rt, memory_mb, available_mb), alert)
             };
+            if let Some(alert) = alert {
+                warn!("[{}] {}", name, alert);
+            }
 
             match action {
                 MemoryAction::None => {}
@@ -1017,6 +1031,7 @@ impl Supervisor {
             health_status: status.health_status,
             health_latency_ms: status.health_latency_ms,
             last_error: rt.last_error.clone(),
+            memory_alert: status.memory_alert,
             config: rt.config.clone(),
             config_path: None,
         })
@@ -1145,6 +1160,7 @@ fn status_dto(name: &str, rt: &Runtime) -> ProjectStatusDto {
             None => rt.last_health_status.clone().filter(|s| s == "Crashed" || s == "Failed").unwrap_or_else(|| "Offline".to_string()),
         },
         health_latency_ms: running.and(rt.last_health_latency_ms),
+        memory_alert: running.and(rt.memory_alerts.current.clone()),
     }
 }
 
@@ -1163,6 +1179,10 @@ pub struct ProjectStatusDto {
     pub health_endpoint: String,
     pub health_status: String,
     pub health_latency_ms: Option<f64>,
+    /// Warn-only memory alert (high share of RAM without a limit, or steady growth). `default` keeps
+    /// a newer CLI/GUI working against an older daemon that doesn't send it.
+    #[serde(default)]
+    pub memory_alert: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1181,6 +1201,8 @@ pub struct ProjectInfoDto {
     /// Why the last start/restart failed, or why crash recovery gave up.
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub memory_alert: Option<String>,
     pub config: ProjectConfig,
     pub config_path: Option<String>,
 }

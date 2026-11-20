@@ -320,6 +320,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         println!("{}", "─".repeat(86).dimmed());
 
+                        let mut memory_alerts = Vec::new();
                         for p in filtered {
                             let name = p["name"].as_str().unwrap_or("—");
                             let runtime = p["runtime"].as_str().unwrap_or("—");
@@ -340,6 +341,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .as_f64()
                                 .map(|m| format!("{:.1} MB", m))
                                 .unwrap_or_else(|| "—".to_string());
+                            let memory_alert = p["memory_alert"].as_str();
+                            let mem_colored = match memory_alert {
+                                Some(alert) => {
+                                    memory_alerts.push((name.to_string(), alert.to_string()));
+                                    format!("{} ⚠", mem).yellow().bold()
+                                }
+                                None => mem.dimmed(),
+                            };
                             let status = p["status"].as_str().unwrap_or("STOPPED");
                             let health = p["health_status"].as_str().unwrap_or("Offline");
 
@@ -362,10 +371,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 port.cyan(),
                                 int_port.blue(),
                                 pid,
-                                mem.dimmed(),
+                                mem_colored,
                                 status_colored,
                                 health_colored
                             );
+                        }
+                        if !memory_alerts.is_empty() {
+                            println!();
+                            for (name, alert) in &memory_alerts {
+                                println!("{} {}: {}", "⚠".yellow().bold(), name.bold(), alert.yellow());
+                            }
                         }
                         println!();
                     }
@@ -1321,6 +1336,9 @@ fn print_project_info(info: &ProjectInfoDto) {
         "Memory Usage:",
         info.memory_mb.map(|m| format!("{:.1} MB", m)).unwrap_or_else(|| "—".to_string())
     );
+    if let Some(ref alert) = info.memory_alert {
+        println!("  {:<22} {}", "Memory Alert:", alert.yellow().bold());
+    }
     println!("  {:<22} {}", "Restart Count:", info.restart_count);
     println!(
         "  {:<22} {:?} {} ({}, latency: {})",
@@ -1339,14 +1357,20 @@ fn print_project_info(info: &ProjectInfoDto) {
         info.config.startup_timeout,
         info.config.drain_timeout
     );
-    println!(
-        "  {:<22} max={:?} MB (warn={:.0}%, restart={:.0}%, kill={:.0}%)",
-        "Memory Limits:",
-        info.config.max_memory_mb,
-        info.config.warning_threshold * 100.0,
-        info.config.restart_threshold * 100.0,
-        info.config.kill_threshold * 100.0
-    );
+    match info.config.max_memory_mb {
+        Some(max) => println!(
+            "  {:<22} max={:.0} MB (warn={:.0}%, restart={:.0}%, kill={:.0}%)",
+            "Memory Limits:",
+            max,
+            info.config.warning_threshold * 100.0,
+            info.config.restart_threshold * 100.0,
+            info.config.kill_threshold * 100.0
+        ),
+        None => println!(
+            "  {:<22} not set (warn-only: high share of RAM, steady growth; set max_memory_mb to restart/kill)",
+            "Memory Limits:"
+        ),
+    }
     if let Some(ref pre) = info.config.pre_start {
         println!("  {:<22} {}", "Pre-Start Hook:", pre);
     }

@@ -1,4 +1,5 @@
 pub mod docker;
+pub mod memory_alerts;
 pub mod proc_table;
 pub mod runner;
 pub mod supervisor;
