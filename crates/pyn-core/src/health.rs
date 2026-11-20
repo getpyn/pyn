@@ -66,19 +66,23 @@ pub async fn probe_endpoint(target: &HealthTarget<'_>) -> (bool, Option<f64>) {
     }
 }
 
-fn loopback(port: u16) -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], port))
+/// Connects to the app on 127.0.0.1, falling back to [::1]: runtimes that listen on "localhost"
+/// (e.g. Node 17+) may bind only the IPv6 loopback. Each attempt is bounded by `CONNECT_TIMEOUT`.
+pub async fn connect_loopback(port: u16) -> Option<TcpStream> {
+    for addr in [SocketAddr::from(([127, 0, 0, 1], port)), SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))] {
+        if let Ok(Ok(stream)) = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+            return Some(stream);
+        }
+    }
+    None
 }
 
 async fn probe_tcp(port: u16) -> bool {
-    matches!(timeout(CONNECT_TIMEOUT, TcpStream::connect(loopback(port))).await, Ok(Ok(_)))
+    connect_loopback(port).await.is_some()
 }
 
 async fn probe_http(target: &HealthTarget<'_>) -> bool {
-    let mut stream = match timeout(CONNECT_TIMEOUT, TcpStream::connect(loopback(target.port))).await {
-        Ok(Ok(s)) => s,
-        _ => return false,
-    };
+    let Some(mut stream) = connect_loopback(target.port).await else { return false };
 
     let path = if target.path.starts_with('/') { target.path } else { "/" };
     let default_host = format!("127.0.0.1:{}", target.port);
@@ -143,6 +147,26 @@ mod tests {
         let (ok, _) = probe_endpoint(&target).await;
         assert!(!ok);
         assert!(started.elapsed() < PROBE_TIMEOUT + Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn app_listening_only_on_ipv6_loopback_is_healthy() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            return; // host without IPv6
+        };
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                // Read the request first: closing with unread data sends a reset that can discard the reply.
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+            }
+        });
+        let tcp = HealthTarget { port, check_type: &HealthCheckType::Tcp, path: "/", host_header: None };
+        assert!(probe_endpoint(&tcp).await.0);
+        let http = HealthTarget { port, check_type: &HealthCheckType::Http, path: "/", host_header: None };
+        assert!(probe_endpoint(&http).await.0);
     }
 
     #[tokio::test]

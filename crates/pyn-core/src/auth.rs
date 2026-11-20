@@ -71,23 +71,4 @@ mod tests {
         assert_ne!(t1, t2, "Consecutive tokens must be cryptographically distinct");
         assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
     }
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_generate_random_token_entropy_and_length() {
-        let t1 = generate_random_token();
-        let t2 = generate_random_token();
-        assert_eq!(t1.len(), 64);
-        assert_eq!(t2.len(), 64);
-        assert_ne!(t1, t2, "Consecutive tokens must be cryptographically distinct");
-        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
-    }
 }

@@ -6,9 +6,16 @@
 
 use std::collections::HashMap;
 
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    ppid: u32,
+    rss_bytes: u64,
+    /// Same unit as `start_marker`; 0 when unknown.
+    start: u64,
+}
+
 pub struct ProcTable {
-    /// pid → (parent pid, resident memory in bytes)
-    entries: HashMap<u32, (u32, u64)>,
+    entries: HashMap<u32, Entry>,
 }
 
 impl ProcTable {
@@ -21,22 +28,30 @@ impl ProcTable {
     }
 
     /// `root` and every descendant (parent links), root first.
+    ///
+    /// A process only counts as a child if it started no earlier than its parent: Windows keeps the
+    /// parent PID of a process after the parent exits, and PIDs are reused, so an unrelated older
+    /// process can carry a stale parent PID that now belongs to one of ours.
     pub fn tree(&self, root: u32) -> Vec<u32> {
         if !self.entries.contains_key(&root) {
             return Vec::new();
         }
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (&pid, &(ppid, _)) in &self.entries {
-            if pid != ppid {
-                children.entry(ppid).or_default().push(pid);
+        for (&pid, entry) in &self.entries {
+            if pid != entry.ppid {
+                children.entry(entry.ppid).or_default().push(pid);
             }
         }
         let mut out = vec![root];
         let mut i = 0;
         while i < out.len() {
-            if let Some(kids) = children.get(&out[i]) {
+            let parent = out[i];
+            let parent_start = self.entries.get(&parent).map(|e| e.start).unwrap_or(0);
+            if let Some(kids) = children.get(&parent) {
                 for &kid in kids {
-                    if !out.contains(&kid) {
+                    let kid_start = self.entries.get(&kid).map(|e| e.start).unwrap_or(0);
+                    let plausible = parent_start == 0 || kid_start == 0 || kid_start >= parent_start;
+                    if plausible && !out.contains(&kid) {
                         out.push(kid);
                     }
                 }
@@ -52,7 +67,7 @@ impl ProcTable {
         if tree.is_empty() {
             return None;
         }
-        Some(tree.iter().filter_map(|pid| self.entries.get(pid)).map(|&(_, rss)| rss).sum())
+        Some(tree.iter().filter_map(|pid| self.entries.get(pid)).map(|e| e.rss_bytes).sum())
     }
 }
 
@@ -67,16 +82,16 @@ pub fn start_marker(pid: u32) -> Option<u64> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        use sysinfo::{Pid, System};
+        use sysinfo::{Pid, ProcessRefreshKind, System};
         let mut sys = System::new();
         let pid = Pid::from(pid as usize);
-        sys.refresh_process(pid);
+        sys.refresh_process_specifics(pid, ProcessRefreshKind::new());
         sys.process(pid).map(|p| p.start_time())
     }
 }
 
 #[cfg(target_os = "linux")]
-fn read_entries() -> HashMap<u32, (u32, u64)> {
+fn read_entries() -> HashMap<u32, Entry> {
     let page_size = nix::unistd::sysconf(nix::unistd::SysconfVar::PAGE_SIZE)
         .ok()
         .flatten()
@@ -89,24 +104,25 @@ fn read_entries() -> HashMap<u32, (u32, u64)> {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) else { continue };
         let Some((_, rest)) = stat.rsplit_once(')') else { continue };
         let fields: Vec<&str> = rest.split_whitespace().collect();
-        // After ')': state(0) ppid(1) ... rss(21, in pages)
-        let ppid = fields.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-        let rss_pages: u64 = fields.get(21).and_then(|v| v.parse().ok()).unwrap_or(0);
-        entries.insert(pid, (ppid, rss_pages * page_size));
+        // After ')': state(0) ppid(1) ... starttime(19) vsize(20) rss(21, in pages)
+        let field = |i: usize| fields.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        entries.insert(pid, Entry { ppid: field(1) as u32, rss_bytes: field(21) * page_size, start: field(19) });
     }
     entries
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_entries() -> HashMap<u32, (u32, u64)> {
-    use sysinfo::System;
+fn read_entries() -> HashMap<u32, Entry> {
+    use sysinfo::{ProcessRefreshKind, System};
     let mut sys = System::new();
-    sys.refresh_processes();
+    // Memory only: the default refresh also gathers CPU, disk I/O and the exe path of every process
+    // on the machine, none of which the guardian uses.
+    sys.refresh_processes_specifics(ProcessRefreshKind::new().with_memory());
     sys.processes()
         .iter()
         .map(|(pid, p)| {
             let ppid = p.parent().map(|pp| pp.as_u32()).unwrap_or(0);
-            (pid.as_u32(), (ppid, p.memory()))
+            (pid.as_u32(), Entry { ppid, rss_bytes: p.memory(), start: p.start_time() })
         })
         .collect()
 }
@@ -115,20 +131,37 @@ fn read_entries() -> HashMap<u32, (u32, u64)> {
 mod tests {
     use super::*;
 
+    fn entry(ppid: u32, rss_bytes: u64, start: u64) -> Entry {
+        Entry { ppid, rss_bytes, start }
+    }
+
     #[test]
     fn tree_sums_descendants_and_ignores_others() {
         let table = ProcTable {
             entries: HashMap::from([
-                (1, (0, 100)),
-                (10, (1, 1_000)),   // root of the app
-                (11, (10, 2_000)),  // worker
-                (12, (11, 3_000)),  // worker's child
-                (20, (1, 50_000)),  // unrelated
+                (1, entry(0, 100, 1)),
+                (10, entry(1, 1_000, 50)),  // root of the app
+                (11, entry(10, 2_000, 51)), // worker
+                (12, entry(11, 3_000, 52)), // worker's child
+                (20, entry(1, 50_000, 10)), // unrelated
             ]),
         };
         assert_eq!(table.tree_rss_bytes(10), Some(6_000));
         assert_eq!(table.tree_rss_bytes(99), None);
         assert_eq!(table.tree(10).len(), 3);
+    }
+
+    #[test]
+    fn stale_parent_pid_from_a_recycled_pid_is_not_a_child() {
+        let table = ProcTable {
+            entries: HashMap::from([
+                (10, entry(1, 1_000, 500)),  // our instance, started at 500
+                (11, entry(10, 2_000, 501)), // real child
+                (30, entry(10, 9_000, 100)), // older process whose dead parent also had PID 10
+            ]),
+        };
+        assert_eq!(table.tree(10), vec![10, 11]);
+        assert_eq!(table.tree_rss_bytes(10), Some(3_000));
     }
 
     #[test]

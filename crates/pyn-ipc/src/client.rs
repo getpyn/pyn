@@ -3,6 +3,15 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
+/// Start of the error returned when the daemon answered with a non-200 status (it received the
+/// request and refused it), as opposed to the daemon being unreachable.
+const DAEMON_ERROR_PREFIX: &str = "Daemon returned error:";
+
+/// True when an `ipc_call` error means the daemon processed the request and rejected it.
+pub fn is_daemon_rejection(error: &str) -> bool {
+    error.starts_with(DAEMON_ERROR_PREFIX)
+}
+
 pub fn ipc_call(
     host: &str,
     port: u16,
@@ -40,7 +49,7 @@ pub fn ipc_call(
     if let Some((headers, body)) = response_str.split_once("\r\n\r\n") {
         let status_line = headers.lines().next().unwrap_or("");
         if !status_line.contains("200 OK") {
-            return Err(format!("Daemon returned error: {}\n{}", status_line, body));
+            return Err(format!("{} {}\n{}", DAEMON_ERROR_PREFIX, status_line, body));
         }
 
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON response from daemon: {}", e))

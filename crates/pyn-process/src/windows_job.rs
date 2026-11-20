@@ -5,17 +5,22 @@
 pub mod job {
     use std::io;
     use std::os::windows::io::RawHandle;
+    use std::sync::OnceLock;
     use tracing::debug;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-        TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
-    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenThread, ResumeThread, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
 
     pub struct JobObject {
         handle: HANDLE,
@@ -68,6 +73,65 @@ pub mod job {
                 TerminateJobObject(self.handle, 1);
             }
         }
+
+        /// PIDs of every live process in the job: exactly the instance's tree, from the kernel,
+        /// without scanning the system process list (and immune to parent-PID reuse).
+        pub fn process_ids(&self) -> io::Result<Vec<u32>> {
+            let mut capacity = 64usize;
+            loop {
+                // The header (two u32) fits in two usize words on any target; PID slots follow.
+                let header_words = 2;
+                let mut buffer = vec![0usize; header_words + capacity];
+                let byte_len = std::mem::size_of_val(buffer.as_slice()) as u32;
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.handle,
+                        JobObjectBasicProcessIdList,
+                        buffer.as_mut_ptr() as *mut _,
+                        byte_len,
+                        std::ptr::null_mut(),
+                    )
+                };
+                let list = unsafe { &*(buffer.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+                let assigned = list.NumberOfAssignedProcesses as usize;
+                if ok == 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(ERROR_MORE_DATA as i32) && assigned > capacity {
+                        capacity = assigned + 16;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                let listed = list.NumberOfProcessIdsInList as usize;
+                if assigned > listed {
+                    capacity = assigned + 16;
+                    continue; // processes were added while we asked
+                }
+                let first = std::ptr::addr_of!(list.ProcessIdList) as *const usize;
+                let ids = unsafe { std::slice::from_raw_parts(first, listed) };
+                return Ok(ids.iter().map(|&pid| pid as u32).collect());
+            }
+        }
+
+        /// Sum of the working sets of every process in the job (same measure as Task Manager's
+        /// "Memory" column). Processes that exit while we measure are skipped.
+        pub fn working_set_bytes(&self) -> io::Result<u64> {
+            Ok(self.process_ids()?.into_iter().filter_map(process_working_set).sum())
+        }
+    }
+
+    fn process_working_set(pid: u32) -> Option<u64> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return None;
+            }
+            let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let ok = K32GetProcessMemoryInfo(handle, &mut counters, counters.cb);
+            CloseHandle(handle);
+            (ok != 0).then_some(counters.WorkingSetSize as u64)
+        }
     }
 
     impl Drop for JobObject {
@@ -79,9 +143,40 @@ pub mod job {
         }
     }
 
-    /// Resumes every thread of a process created with CREATE_SUSPENDED (there is only the main thread).
-    /// Spawning suspended and assigning to the job *before* resuming means no child can start outside the job.
-    pub fn resume_process(pid: u32) -> io::Result<()> {
+    type NtResumeProcessFn = unsafe extern "system" fn(HANDLE) -> i32;
+
+    /// `ntdll!NtResumeProcess`, looked up once. It is undocumented but has been stable since Windows XP;
+    /// when it is missing, `resume_process` falls back to the documented (slower) thread walk.
+    fn nt_resume_process() -> Option<NtResumeProcessFn> {
+        static FUNCTION: OnceLock<Option<NtResumeProcessFn>> = OnceLock::new();
+        *FUNCTION.get_or_init(|| unsafe {
+            let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+            let module = GetModuleHandleW(ntdll.as_ptr());
+            if module == 0 {
+                return None;
+            }
+            let address = GetProcAddress(module, c"NtResumeProcess".as_ptr().cast())?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtResumeProcessFn>(address))
+        })
+    }
+
+    /// Resumes a process created with CREATE_SUSPENDED. Spawning suspended and assigning to the job
+    /// *before* resuming means no child can start outside the job.
+    ///
+    /// One kernel call through `NtResumeProcess` on the process handle; otherwise a walk over the
+    /// system thread list (a snapshot of every thread on the machine) to resume the main thread.
+    pub fn resume_process(process: RawHandle, pid: u32) -> io::Result<()> {
+        if let Some(resume) = nt_resume_process() {
+            // NTSTATUS: negative values are errors.
+            if unsafe { resume(process as HANDLE) } >= 0 {
+                return Ok(());
+            }
+            debug!("NtResumeProcess failed for {}; falling back to the thread walk", pid);
+        }
+        resume_threads(pid)
+    }
+
+    fn resume_threads(pid: u32) -> io::Result<()> {
         unsafe {
             let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             if snapshot == INVALID_HANDLE_VALUE {

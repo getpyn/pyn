@@ -23,6 +23,8 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Threading",
     "Win32_Security",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
 ] }
 
 [target.'cfg(unix)'.dependencies]

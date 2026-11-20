@@ -18,6 +18,8 @@ use pyn_core::{
 use pyn_ipc::ipc_call;
 use pyn_process::ProjectInfoDto;
 
+mod static_server;
+
 #[derive(Parser)]
 #[command(
     name = "pyn",
@@ -180,6 +182,22 @@ enum Commands {
         /// Automatically install completion hook into your user shell profile
         #[arg(short, long)]
         install: bool,
+    },
+
+    /// Serve a directory over HTTP (the command PYN uses for auto-detected static sites)
+    #[command(hide = true)]
+    ServeStatic {
+        /// Port to listen on (PYN passes the internal port)
+        #[arg(long)]
+        port: u16,
+
+        /// Directory to serve
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+
+        /// Address to listen on; the PYN proxy reaches apps on the loopback interface
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
     },
 }
 
@@ -689,6 +707,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 restart_by_name(&target, force, image.as_deref(), &host, port, token.as_deref());
             }
         }
+        Commands::ServeStatic { port, dir, host } => {
+            static_server::serve(&host, port, &dir).await?;
+        }
         Commands::Completion { shell, install } => {
             let default_shell = if cfg!(windows) {
                 ShellType::Powershell
@@ -1080,17 +1101,54 @@ fn save_and_register_project(
     fs::create_dir_all(&projects_dir)?;
     let save_path = projects_dir.join(format!("{}.yaml", proj_cfg.name));
     let yaml_content = serde_yaml::to_string(proj_cfg)?;
-    fs::write(&save_path, yaml_content)?;
-
     let reg = RegistryManager::new(None);
+    // Remembered so a project the daemon rejects leaves no trace (it would come back at the next daemon start).
+    let previous = PreviousRegistration {
+        yaml: fs::read_to_string(&save_path).ok(),
+        registered_path: reg.list().get(&proj_cfg.name).cloned(),
+    };
+    fs::write(&save_path, yaml_content)?;
     reg.register(&proj_cfg.name, &save_path)?;
 
     let body = serde_json::to_value(proj_cfg)?;
     if let Err(e) = ipc_call(host, ipc_port, "POST", "/add_project", token, Some(&body), 10) {
         eprintln!("{} Failed to add project '{}': {}", "[pyn] ERROR:".red().bold(), proj_cfg.name, e);
+        if pyn_ipc::is_daemon_rejection(&e) {
+            previous.restore(&reg, &proj_cfg.name, &save_path);
+        } else {
+            // Daemon unreachable: keep the saved project, the daemon loads it when it starts.
+            eprintln!("{} The project was saved and will be loaded when the daemon starts.", "[pyn]".cyan().bold());
+        }
         std::process::exit(1);
     }
     Ok(save_path)
+}
+
+/// A project's stored config and registry entry before `pyn add` changed them.
+struct PreviousRegistration {
+    yaml: Option<String>,
+    registered_path: Option<PathBuf>,
+}
+
+impl PreviousRegistration {
+    /// Puts the project file and registry entry back as they were. Failures are reported, not fatal:
+    /// the daemon already rejected the project, and the caller exits with an error anyway.
+    fn restore(&self, reg: &RegistryManager, name: &str, save_path: &Path) {
+        let file_result = match &self.yaml {
+            Some(yaml) => fs::write(save_path, yaml),
+            None => fs::remove_file(save_path),
+        };
+        if let Err(e) = file_result {
+            eprintln!("{} Could not roll back {:?}: {}", "[pyn] WARNING:".yellow().bold(), save_path, e);
+        }
+        let registry_result = match &self.registered_path {
+            Some(path) => reg.register(name, path),
+            None => reg.unregister(name).map(|_| ()),
+        };
+        if let Err(e) = registry_result {
+            eprintln!("{} Could not roll back the registration of '{}': {}", "[pyn] WARNING:".yellow().bold(), name, e);
+        }
+    }
 }
 
 fn resolve_project_name(project: Option<String>, cmd_hint: &str) -> String {

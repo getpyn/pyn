@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 
 use pyn_core::{
     get_project_log_path, probe_endpoint, wait_for_health, HealthCheckType, HealthTarget, PortAllocator, ProjectConfig,
-    PynConfig, RotatingLog, RuntimeRecord, SharedLog, StateManager, TargetState,
+    PynConfig, ReservedPorts, RotatingLog, RuntimeRecord, SharedLog, StateManager, TargetState,
 };
 use pyn_proxy::ProxyManager;
 
@@ -26,6 +26,7 @@ const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const WORKER_STARTUP_GRACE: Duration = Duration::from_secs(3);
 /// A hot-swap runs two copies at once; only swap when free RAM covers the new copy with this margin.
 const SWAP_MEMORY_MARGIN: f64 = 1.1;
+const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
 
 /// One running instance of a project: a process tree or a container.
 pub enum ProjectInstance {
@@ -126,6 +127,8 @@ struct Runtime {
     last_error: Option<String>,
     memory_swap_after: Option<Instant>,
     memory_warned_at: Option<Instant>,
+    /// A crash-recovery loop is running for this project; a second one would double-count attempts.
+    recovering: bool,
 }
 
 impl Runtime {
@@ -137,6 +140,7 @@ impl Runtime {
             started_at: None,
             restart_count: 0,
             crash_count: 0,
+            recovering: false,
             last_memory_mb: None,
             last_health_latency_ms: None,
             last_health_status: None,
@@ -178,6 +182,8 @@ enum MemoryAction {
 
 pub struct Supervisor {
     log_dir: PathBuf,
+    /// Daemon-owned ports (IPC, internal range) that no project may claim as its public port.
+    reserved_ports: ReservedPorts,
     projects: RwLock<HashMap<String, Arc<Slot>>>,
     port_allocator: PortAllocator,
     proxy_manager: Arc<ProxyManager>,
@@ -186,6 +192,8 @@ pub struct Supervisor {
     shutdown: CancellationToken,
     /// Background work (watchers, drains, hooks, recovery) awaited during shutdown.
     tasks: TaskTracker,
+    /// Reused by the guardian for the free-RAM reading instead of building a new one every tick.
+    system: Arc<StdMutex<sysinfo::System>>,
 }
 
 impl Supervisor {
@@ -195,6 +203,7 @@ impl Supervisor {
         proxy_manager: Arc<ProxyManager>,
         state_manager: Arc<StateManager>,
     ) -> Self {
+        let reserved_ports = config.reserved_ports();
         let mut map = HashMap::new();
         for (name, p_cfg) in config.projects {
             if let Some(port) = p_cfg.port.filter(|_| p_cfg.proxy) {
@@ -204,12 +213,32 @@ impl Supervisor {
         }
         Self {
             log_dir: config.log_dir,
+            reserved_ports,
             projects: RwLock::new(map),
             port_allocator,
             proxy_manager,
             state_manager,
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
+            system: Arc::new(StdMutex::new(sysinfo::System::new())),
+        }
+    }
+
+    /// Releases the log file handle of every project that is not running (see `RotatingLog::close`).
+    /// A log in use right now is skipped; a late write after this just reopens the file until the next tick.
+    fn close_idle_logs(&self) {
+        for (_, slot) in self.all_slots() {
+            let log = {
+                let rt = slot.rt();
+                if rt.running().is_some() {
+                    continue;
+                }
+                rt.log.clone()
+            };
+            let Ok(mut guard) = log.try_lock() else { continue };
+            if guard.is_open() {
+                guard.close();
+            }
         }
     }
 
@@ -244,10 +273,24 @@ impl Supervisor {
 
     // ── Lifecycle ────────────────────────────────────────────────────────────
 
+    /// User-initiated start: a fresh start gets the full `max_restarts` budget again.
     pub async fn start_project(self: &Arc<Self>, name: &str) -> Result<(), String> {
         let slot = self.slot(name)?;
         let _op = slot.ops.lock().await;
+        slot.rt().crash_count = 0;
         self.start_locked(name, &slot, None).await
+    }
+
+    /// Start at daemon boot of a project persisted as RUNNING. A failure (e.g. its database is not up
+    /// yet after a reboot) is retried with crash-recovery backoff instead of leaving the app down.
+    pub async fn autostart_project(self: &Arc<Self>, name: &str) -> Result<(), String> {
+        let result = self.start_project(name).await;
+        if result.is_err() && self.state_manager.get_target_state(name).await == TargetState::Running {
+            if let Some(slot) = self.slot_opt(name) {
+                self.schedule_recovery(name, slot);
+            }
+        }
+        result
     }
 
     /// Zero-downtime hot-swap with health-gated automatic rollback (or stop + start when the project
@@ -255,6 +298,7 @@ impl Supervisor {
     pub async fn restart_project(self: &Arc<Self>, name: &str, force: bool, image_override: Option<&str>) -> Result<(), String> {
         let slot = self.slot(name)?;
         let _op = slot.ops.lock().await;
+        slot.rt().crash_count = 0;
         self.restart_locked(name, &slot, force, image_override).await
     }
 
@@ -264,6 +308,9 @@ impl Supervisor {
         // Persist "stopped" before the process goes away, so nothing restarts it.
         self.state_manager.set_target_state(name, TargetState::Stopped).await;
         self.stop_locked(name, &slot, false).await;
+        // A stopped project must not hold its public port: clients get "connection refused" instead
+        // of accept-then-reset, and the port is free for other use.
+        self.proxy_manager.remove_proxy(name).await;
         info!("Project '{}' stopped", name);
         Ok(())
     }
@@ -274,19 +321,24 @@ impl Supervisor {
         }
         config.validate().map_err(|e| format!("Invalid config for '{}': {}", config.name, e))?;
         let name = config.name.clone();
+        let public_port = config.port.filter(|_| config.proxy);
+        if let Some(port) = public_port {
+            self.reserved_ports.check_public_port(port)?;
+        }
 
-        if let Some(port) = config.port.filter(|_| config.proxy) {
-            let clash = self.all_slots().into_iter().find(|(other, slot)| {
+        // The clash check and the insert happen under one write lock, so two concurrent adds
+        // can't both claim the same public port.
+        let mut map = self.projects.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(port) = public_port {
+            let clash = map.iter().find(|(other, slot)| {
                 let rt = slot.rt();
-                *other != name && rt.config.proxy && rt.config.port == Some(port)
+                **other != name && rt.config.proxy && rt.config.port == Some(port)
             });
             if let Some((other, _)) = clash {
                 return Err(format!("Public port {} is already used by project '{}'", port, other));
             }
             self.port_allocator.exclude(port);
         }
-
-        let mut map = self.projects.write().unwrap_or_else(|p| p.into_inner());
         match map.get(&name) {
             Some(slot) => {
                 // Takes effect on the next start/restart; the running instance keeps its config.
@@ -410,9 +462,15 @@ impl Supervisor {
         let (instance, latency) = match self.launch(name, &config, &log, image_override).await {
             Ok(v) => v,
             Err(e) => {
-                let mut rt = slot.rt();
-                rt.last_error = Some(e.clone());
-                rt.last_health_status = Some("Failed".to_string());
+                {
+                    let mut rt = slot.rt();
+                    rt.last_error = Some(e.clone());
+                    rt.last_health_status = Some("Failed".to_string());
+                }
+                // Keep the public port only while crash recovery is going to retry.
+                if config.proxy && self.state_manager.get_target_state(name).await != TargetState::Running {
+                    self.proxy_manager.remove_proxy(name).await;
+                }
                 return Err(format!("Project '{}' failed to start: {}", name, e));
             }
         };
@@ -456,7 +514,13 @@ impl Supervisor {
 
         if force || !config.graceful_restart || !config.proxy {
             self.stop_locked(name, slot, force).await;
-            self.start_locked(name, slot, image_override).await?;
+            if let Err(e) = self.start_locked(name, slot, image_override).await {
+                // The old instance is already gone; retry instead of leaving the project down.
+                if self.state_manager.get_target_state(name).await == TargetState::Running {
+                    self.schedule_recovery(name, Arc::clone(slot));
+                }
+                return Err(e);
+            }
             slot.rt().restart_count += 1;
             return Ok(());
         }
@@ -559,14 +623,14 @@ impl Supervisor {
             return;
         }
         let Some(slot) = self.slot_opt(name) else { return };
-        let proxied = {
+        let (proxied, exited) = {
             let mut rt = slot.rt();
             // Only the *current* instance can crash. An instance we replaced (hot-swap) or stopped
             // was already removed from the slot, so its exit is expected and ignored here.
             if rt.instance.as_ref().map(|i| i.id()) != Some(instance_id) {
                 return;
             }
-            rt.instance = None;
+            let exited = rt.instance.take();
             let uptime = rt.started_at.map(|t| t.elapsed()).unwrap_or_default();
             if uptime >= Duration::from_secs(rt.config.min_uptime) {
                 rt.crash_count = 0;
@@ -574,10 +638,15 @@ impl Supervisor {
             rt.last_health_status = Some("Crashed".to_string());
             rt.last_health_latency_ms = None;
             rt.last_memory_mb = None;
-            rt.config.proxy
+            (rt.config.proxy, exited)
         };
 
         error!("[{}] Instance exited unexpectedly", name);
+        if let Some(exited) = exited {
+            // Processes: no-op. Containers: removes the exited container, which would otherwise
+            // stay on disk after every crash or guardian kill.
+            exited.terminate(0).await;
+        }
         if proxied {
             self.proxy_manager.swap_target(name, None).await;
         }
@@ -590,46 +659,85 @@ impl Supervisor {
     /// Restarts a crashed project with capped exponential backoff, retrying failed starts,
     /// until `max_restarts` consecutive attempts have failed.
     fn schedule_recovery(self: &Arc<Self>, name: &str, slot: Arc<Slot>) {
+        {
+            let mut rt = slot.rt();
+            if rt.recovering {
+                return;
+            }
+            rt.recovering = true;
+        }
         let sup = Arc::clone(self);
         let name = name.to_string();
         self.tasks.spawn(async move {
-            loop {
-                let (config, attempt) = {
-                    let rt = slot.rt();
-                    (rt.config.clone(), rt.crash_count)
-                };
-                if !config.restart_on_crash {
-                    error!("[{}] Crash recovery is disabled (restart_on_crash: false)", name);
-                    return;
-                }
-                if attempt >= config.max_restarts {
-                    let message = format!("gave up after {} consecutive restart attempts", attempt);
-                    error!("[{}] {}", name, message);
-                    slot.rt().last_error = Some(message);
-                    return;
-                }
-                slot.rt().crash_count = attempt + 1;
-                let delay = config.backoff_secs(attempt);
-                warn!("[{}] Restarting in {}s (attempt {}/{})", name, delay, attempt + 1, config.max_restarts);
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                    _ = sup.shutdown.cancelled() => return,
-                }
-
-                let _op = slot.ops.lock().await;
-                let still_registered = sup.slot_opt(&name).is_some_and(|s| Arc::ptr_eq(&s, &slot));
-                if sup.shutdown.is_cancelled() || !still_registered {
-                    return;
-                }
-                if sup.state_manager.get_target_state(&name).await != TargetState::Running || slot.rt().running().is_some() {
-                    return; // stopped or started by someone else meanwhile
-                }
-                match sup.start_locked(&name, &slot, None).await {
-                    Ok(()) => return,
-                    Err(e) => error!("[{}] Restart attempt failed: {}", name, e),
-                }
+            if !sup.recovery_loop(&name, &slot).await {
+                slot.rt().recovering = false;
             }
         });
+    }
+
+    /// Runs while `rt.recovering` is set. Returns `true` when it handed recovery over to a newly
+    /// started instance (the flag was already cleared for it), `false` when the caller must clear it.
+    async fn recovery_loop(self: &Arc<Self>, name: &str, slot: &Arc<Slot>) -> bool {
+        loop {
+            let (config, attempt) = {
+                let rt = slot.rt();
+                (rt.config.clone(), rt.crash_count)
+            };
+            if !config.restart_on_crash {
+                error!("[{}] Crash recovery is disabled (restart_on_crash: false)", name);
+                self.release_port_if_idle(name, slot).await;
+                return false;
+            }
+            if attempt >= config.max_restarts {
+                let message = format!("gave up after {} consecutive restart attempts", attempt);
+                error!("[{}] {}", name, message);
+                slot.rt().last_error = Some(message);
+                self.release_port_if_idle(name, slot).await;
+                return false;
+            }
+            slot.rt().crash_count = attempt + 1;
+            let delay = config.backoff_secs(attempt);
+            warn!("[{}] Restarting in {}s (attempt {}/{})", name, delay, attempt + 1, config.max_restarts);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                _ = self.shutdown.cancelled() => return false,
+            }
+
+            let _op = slot.ops.lock().await;
+            let still_registered = self.slot_opt(name).is_some_and(|s| Arc::ptr_eq(&s, slot));
+            if self.shutdown.is_cancelled() || !still_registered {
+                return false;
+            }
+            if self.state_manager.get_target_state(name).await != TargetState::Running || slot.rt().running().is_some() {
+                return false; // stopped or started by someone else meanwhile
+            }
+            // Cleared before the start: if the new instance crashes right after becoming current,
+            // its exit must be able to schedule a fresh recovery.
+            slot.rt().recovering = false;
+            match self.start_locked(name, slot, None).await {
+                Ok(()) => return true,
+                Err(e) => {
+                    error!("[{}] Restart attempt failed: {}", name, e);
+                    let mut rt = slot.rt();
+                    if rt.recovering {
+                        return true; // another recovery took over meanwhile
+                    }
+                    rt.recovering = true;
+                }
+            }
+        }
+    }
+
+    /// Closes the public port of a project that is down and will not be restarted automatically.
+    async fn release_port_if_idle(&self, name: &str, slot: &Arc<Slot>) {
+        let _op = slot.ops.lock().await;
+        let (proxied, running) = {
+            let rt = slot.rt();
+            (rt.config.proxy, rt.running().is_some())
+        };
+        if proxied && !running {
+            self.proxy_manager.remove_proxy(name).await;
+        }
     }
 
     // ── Shutdown and startup reconciliation ──────────────────────────────────
@@ -690,7 +798,10 @@ impl Supervisor {
                     match state.pid_start_time {
                         Some(marker) if crate::proc_table::start_marker(pid) == Some(marker) => {
                             warn!("[{}] Killing leftover process tree {} from a previous daemon run", name, pid);
-                            kill_leftover_tree(pid);
+                            // Scans the process table: keep it off the async worker threads.
+                            if let Err(e) = tokio::task::spawn_blocking(move || kill_leftover_tree(pid)).await {
+                                error!("[{}] Killing leftover process tree {} failed: {}", name, pid, e);
+                            }
                         }
                         Some(_) => {} // gone, or the PID now belongs to another process
                         None => warn!("[{}] Previous run recorded PID {} without a start time; not touching it", name, pid),
@@ -728,21 +839,27 @@ impl Supervisor {
     }
 
     async fn guardian_tick(self: &Arc<Self>) {
+        self.close_idle_logs();
         let running = self.running_instances();
         if running.is_empty() {
             return;
         }
-        let snapshot = tokio::task::spawn_blocking(|| {
-            let mut sys = sysinfo::System::new();
-            sys.refresh_memory();
-            (ProcTable::snapshot(), sys.available_memory() as f64 / (1024.0 * 1024.0))
+        let instances: Vec<Arc<ProjectInstance>> = running.iter().map(|(_, _, i)| Arc::clone(i)).collect();
+        let system = Arc::clone(&self.system);
+        let measured = tokio::task::spawn_blocking(move || {
+            let available_mb = {
+                let mut sys = system.lock().unwrap_or_else(|p| p.into_inner());
+                sys.refresh_memory();
+                sys.available_memory() as f64 / BYTES_PER_MB
+            };
+            (measure_process_trees(&instances), available_mb)
         })
         .await;
-        let Ok((table, available_mb)) = snapshot else { return };
+        let Ok((process_mb, available_mb)) = measured else { return };
 
-        for (name, slot, instance) in running {
+        for ((name, slot, instance), process_mb) in running.into_iter().zip(process_mb) {
             let memory_mb = match &*instance {
-                ProjectInstance::Process(p) => table.tree_rss_bytes(p.pid).map(|b| b as f64 / (1024.0 * 1024.0)),
+                ProjectInstance::Process(_) => process_mb,
                 ProjectInstance::Container(c) => c.get_memory_mb().await,
             };
             let Some(memory_mb) = memory_mb else { continue };
@@ -764,11 +881,21 @@ impl Supervisor {
                     instance.kill_tree();
                 }
                 MemoryAction::Swap => {
-                    warn!("[{}] Memory {:.1} MB reached the restart threshold; hot-swapping to reclaim it", name, memory_mb);
                     let sup = Arc::clone(self);
+                    let instance_id = instance.id();
                     self.tasks.spawn(async move {
-                        // Skip when another operation runs; the next tick re-evaluates after the cooldown.
+                        // Another operation is running (maybe this very swap): the next tick decides again.
                         let Ok(_op) = slot.ops.try_lock() else { return };
+                        {
+                            let mut rt = slot.rt();
+                            if rt.instance.as_ref().map(|i| i.id()) != Some(instance_id) {
+                                return; // already replaced meanwhile
+                            }
+                            // The cooldown starts only once the swap really starts; setting it earlier
+                            // would block swaps for 5 minutes whenever the lock happened to be busy.
+                            rt.memory_swap_after = Some(Instant::now() + MEMORY_SWAP_COOLDOWN);
+                        }
+                        warn!("[{}] Memory {:.1} MB reached the restart threshold; hot-swapping to reclaim it", name, memory_mb);
                         if let Err(e) = sup.restart_locked(&name, &slot, false, None).await {
                             warn!("[{}] Memory hot-swap failed: {}", name, e);
                         }
@@ -830,19 +957,23 @@ impl Supervisor {
                     rt.health_failures += 1;
                     rt.last_health_status = Some(format!("Degraded ({} failed checks)", rt.health_failures));
                     let limit = config.unhealthy_restart_after;
-                    if limit > 0 && rt.health_failures >= limit {
-                        rt.health_failures = 0;
-                        true
-                    } else {
-                        false
-                    }
+                    limit > 0 && rt.health_failures >= limit
                 }
             };
             if replace {
-                error!("[{}] Failed {} health checks in a row; replacing the instance", name, config.unhealthy_restart_after);
                 let sup = Arc::clone(self);
+                let instance_id = instance.id();
                 self.tasks.spawn(async move {
+                    // Lock busy: the failure count stays at the limit, so the next tick tries again.
                     let Ok(_op) = slot.ops.try_lock() else { return };
+                    {
+                        let mut rt = slot.rt();
+                        if rt.instance.as_ref().map(|i| i.id()) != Some(instance_id) {
+                            return;
+                        }
+                        rt.health_failures = 0;
+                    }
+                    error!("[{}] Failed {} health checks in a row; replacing the instance", name, config.unhealthy_restart_after);
                     if let Err(e) = sup.restart_locked(&name, &slot, false, None).await {
                         warn!("[{}] Replacing the unhealthy instance failed: {}", name, e);
                     }
@@ -913,6 +1044,34 @@ async fn startup_check(config: &ProjectConfig, instance: &ProjectInstance) -> Re
     }
 }
 
+/// Whole-tree memory (MB) of each process instance, in the same order; `None` for containers
+/// (measured through the Docker API) and for trees that are already gone. Blocking: run off the runtime.
+fn measure_process_trees(instances: &[Arc<ProjectInstance>]) -> Vec<Option<f64>> {
+    // Windows: the Job Object lists exactly the instance's processes, so no system-wide scan is needed.
+    #[cfg(windows)]
+    {
+        instances
+            .iter()
+            .map(|instance| match &**instance {
+                ProjectInstance::Process(p) => p.tree_memory_bytes().map(|b| b as f64 / BYTES_PER_MB),
+                ProjectInstance::Container(_) => None,
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let has_processes = instances.iter().any(|i| matches!(**i, ProjectInstance::Process(_)));
+        let table = has_processes.then(ProcTable::snapshot);
+        instances
+            .iter()
+            .map(|instance| match (&**instance, &table) {
+                (ProjectInstance::Process(p), Some(table)) => table.tree_rss_bytes(p.pid).map(|b| b as f64 / BYTES_PER_MB),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 fn memory_action(rt: &mut Runtime, memory_mb: f64, available_mb: f64) -> MemoryAction {
     let Some(limit) = rt.config.max_memory_mb else { return MemoryAction::None };
     let now = Instant::now();
@@ -926,7 +1085,7 @@ fn memory_action(rt: &mut Runtime, memory_mb: f64, available_mb: f64) -> MemoryA
             return MemoryAction::None;
         }
         if rt.config.proxy && rt.config.graceful_restart && available_mb >= memory_mb * SWAP_MEMORY_MARGIN {
-            rt.memory_swap_after = Some(now + MEMORY_SWAP_COOLDOWN);
+            // The cooldown is set by the swap task once it holds the project lock.
             return MemoryAction::Swap;
         }
         if warn_due {
@@ -953,7 +1112,7 @@ fn kill_leftover_tree(pid: u32) {
         // Normally the Job Object already killed the tree when the old daemon died; this covers the rest.
         let table = ProcTable::snapshot();
         let mut sys = sysinfo::System::new();
-        sys.refresh_processes();
+        sys.refresh_processes_specifics(sysinfo::ProcessRefreshKind::new());
         for member in table.tree(pid) {
             if let Some(process) = sys.process(sysinfo::Pid::from(member as usize)) {
                 process.kill();
@@ -1056,10 +1215,26 @@ mod tests {
     }
 
     #[test]
-    fn guardian_swaps_once_then_cools_down() {
+    fn guardian_keeps_asking_for_a_swap_until_one_actually_starts() {
         let mut rt = runtime_with_limit(100.0);
         assert!(matches!(memory_action(&mut rt, 95.0, 100_000.0), MemoryAction::Swap));
+        // The swap task could not get the lock: no cooldown was set, so the next tick asks again.
+        assert!(matches!(memory_action(&mut rt, 95.0, 100_000.0), MemoryAction::Swap));
+        // Once a swap starts, its task sets the cooldown.
+        rt.memory_swap_after = Some(Instant::now() + MEMORY_SWAP_COOLDOWN);
         assert!(matches!(memory_action(&mut rt, 95.0, 100_000.0), MemoryAction::None), "cooldown");
+    }
+
+    #[tokio::test]
+    async fn logs_of_stopped_projects_are_closed() {
+        let dir = temp_dir("idle_log");
+        let sup = supervisor(&dir).await;
+        sup.add_project(failing_web(&sup, &dir).await).await.unwrap();
+        let log = sup.slot_opt("web").unwrap().rt().log.clone();
+        log.lock().await.note("hello").await;
+        assert!(log.lock().await.is_open());
+        sup.close_idle_logs();
+        assert!(!log.lock().await.is_open());
     }
 
     #[test]
@@ -1067,6 +1242,89 @@ mod tests {
         let mut rt = runtime_with_limit(100.0);
         assert!(matches!(memory_action(&mut rt, 95.0, 50.0), MemoryAction::Warn(_)));
         assert!(matches!(memory_action(&mut rt, 95.0, 50.0), MemoryAction::None), "warning is rate-limited");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pyn_sup_x_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn free_port() -> u16 {
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    }
+
+    async fn supervisor(dir: &std::path::Path) -> Arc<Supervisor> {
+        let state = Arc::new(StateManager::new(Some(dir.join("state.json"))));
+        let base = free_port().await;
+        let allocator = PortAllocator::new(base.saturating_add(1), base.saturating_add(50), Default::default());
+        let config = PynConfig {
+            log_dir: dir.to_path_buf(),
+            internal_port_range_start: base.saturating_add(1),
+            internal_port_range_end: base.saturating_add(50),
+            ..PynConfig::default()
+        };
+        let proxy = ProxyManager::new(pyn_proxy::ProxySettings { bind_host: "127.0.0.1".into(), ..Default::default() });
+        Arc::new(Supervisor::new(config, allocator, Arc::new(proxy), state))
+    }
+
+    /// A proxied project whose process exits at once: every start fails. `exit 1` works in sh and cmd.exe.
+    async fn failing_web(sup: &Supervisor, dir: &std::path::Path) -> ProjectConfig {
+        let mut port = free_port().await;
+        while sup.reserved_ports.check_public_port(port).is_err() {
+            port = free_port().await;
+        }
+        ProjectConfig {
+            name: "web".into(),
+            cwd: dir.to_string_lossy().to_string(),
+            cmd: Some("exit 1".into()),
+            port: Some(port),
+            health_check_type: HealthCheckType::Tcp,
+            startup_timeout: 10,
+            restart_backoff_seconds: 30,
+            log_file: Some(dir.join("web.log")),
+            ..ProjectConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_owned_ports_cannot_be_public_ports() {
+        let dir = temp_dir("reserved");
+        let sup = supervisor(&dir).await;
+        let mut cfg = failing_web(&sup, &dir).await;
+        cfg.port = Some(sup.reserved_ports.ipc_port);
+        assert!(sup.add_project(cfg.clone()).await.unwrap_err().contains("IPC"));
+        cfg.port = Some(sup.reserved_ports.internal_start);
+        assert!(sup.add_project(cfg).await.unwrap_err().contains("internal port range"));
+    }
+
+    #[tokio::test]
+    async fn failed_manual_start_releases_the_public_port() {
+        let dir = temp_dir("release");
+        let sup = supervisor(&dir).await;
+        sup.add_project(failing_web(&sup, &dir).await).await.unwrap();
+        assert!(sup.start_project("web").await.is_err());
+        assert!(!sup.proxy_manager.has_proxy("web"), "a stopped project must not hold its public port");
+        assert!(!sup.slot_opt("web").unwrap().rt().recovering, "a manual start is not retried");
+    }
+
+    #[tokio::test]
+    async fn failed_autostart_is_retried_and_keeps_the_port() {
+        let dir = temp_dir("autostart");
+        let sup = supervisor(&dir).await;
+        sup.add_project(failing_web(&sup, &dir).await).await.unwrap();
+        sup.state_manager.set_target_state("web", TargetState::Running).await;
+
+        assert!(sup.autostart_project("web").await.is_err());
+        assert!(sup.slot_opt("web").unwrap().rt().recovering, "boot failure must schedule crash recovery");
+        assert!(sup.proxy_manager.has_proxy("web"), "port stays reserved while recovery will retry");
+
+        // A second failure path must not start a second recovery loop.
+        assert!(sup.autostart_project("web").await.is_err());
+        sup.stop_project("web").await.unwrap();
+        assert!(!sup.proxy_manager.has_proxy("web"));
+        sup.stop_all(Duration::from_secs(5)).await;
     }
 }
 

@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::error;
@@ -224,6 +223,22 @@ impl PynConfig {
     /// port are all dropped: there is no safe way to guess which one was meant.
     pub fn validate_and_normalize(&mut self) -> Vec<String> {
         let mut problems = Vec::new();
+        if self.internal_port_range_start == 0 || self.internal_port_range_start > self.internal_port_range_end {
+            problems.push(format!(
+                "internal port range {}-{} is invalid; using {}-{}",
+                self.internal_port_range_start,
+                self.internal_port_range_end,
+                default_internal_start(),
+                default_internal_end()
+            ));
+            self.internal_port_range_start = default_internal_start();
+            self.internal_port_range_end = default_internal_end();
+        }
+        let reserved = self.reserved_ports();
+        if reserved.in_internal_range(self.ipc_port) {
+            problems.push(format!("ipc_port {} lies inside the internal port range; it will never be handed out", self.ipc_port));
+        }
+
         let mut port_owners: HashMap<u16, Vec<String>> = HashMap::new();
         for (name, p_cfg) in &self.projects {
             if let Some(port) = p_cfg.port.filter(|_| p_cfg.proxy) {
@@ -241,14 +256,14 @@ impl PynConfig {
             }
 
             let result = p_cfg.validate().and_then(|()| match p_cfg.port.filter(|_| p_cfg.proxy) {
-                Some(port) => match port_owners.get(&port) {
+                Some(port) => reserved.check_public_port(port).and_then(|()| match port_owners.get(&port) {
                     Some(owners) if owners.len() > 1 => {
                         let mut owners = owners.clone();
                         owners.sort();
                         Err(format!("public port {} is claimed by several projects ({})", port, owners.join(", ")))
                     }
                     _ => Ok(()),
-                },
+                }),
                 None => Ok(()),
             });
 
@@ -260,6 +275,41 @@ impl PynConfig {
             }
         }
         problems
+    }
+
+    pub fn reserved_ports(&self) -> ReservedPorts {
+        ReservedPorts {
+            ipc_port: self.ipc_port,
+            internal_start: self.internal_port_range_start,
+            internal_end: self.internal_port_range_end,
+        }
+    }
+}
+
+/// Ports owned by the daemon itself, which no project may use as its public port.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReservedPorts {
+    pub ipc_port: u16,
+    pub internal_start: u16,
+    pub internal_end: u16,
+}
+
+impl ReservedPorts {
+    pub fn in_internal_range(&self, port: u16) -> bool {
+        (self.internal_start..=self.internal_end).contains(&port)
+    }
+
+    pub fn check_public_port(&self, port: u16) -> Result<(), String> {
+        if port == self.ipc_port {
+            return Err(format!("public port {} is the PYN daemon's IPC port", port));
+        }
+        if self.in_internal_range(port) {
+            return Err(format!(
+                "public port {} lies inside the internal port range {}-{} (used for app instances)",
+                port, self.internal_start, self.internal_end
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -518,7 +568,7 @@ pub fn auto_detect_project_in_dir(dir: &Path) -> Result<ProjectConfig, ConfigErr
             cwd_str,
             free_port,
             "static",
-            None,
+            Some(static_site_cmd()),
         ));
     }
 
@@ -541,28 +591,36 @@ pub fn derive_name_from_image(image: &str) -> String {
     }
 }
 
-/// Finds the next free TCP port starting at `start_port` (e.g. 3000, 3001, etc.)
+/// Finds the next free TCP port starting at `start_port` (e.g. 3000, 3001, etc.).
+/// Uses the same probe as the internal allocator (127.0.0.1, 0.0.0.0 and [::1]): the proxy binds
+/// 0.0.0.0 by default, and on Windows a 127.0.0.1-only probe misses a 0.0.0.0 listener.
 pub fn find_free_public_port(start_port: u16) -> u16 {
-    for port in start_port..=start_port + 1000 {
-        if let Ok(listener) = TcpListener::bind(format!("127.0.0.1:{}", port)) {
-            drop(listener);
-            return port;
-        }
-    }
-    start_port
+    let last = start_port.saturating_add(1000);
+    (start_port..=last).find(|&port| port != 0 && crate::port::PortAllocator::is_port_free(port)).unwrap_or(start_port)
 }
 
-pub fn is_valid_project_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 100 {
-        return false;
+/// Command that serves a static site with PYN's built-in file server (`pyn serve-static`).
+/// Uses the `pyn` binary next to the running executable, so no Python/Node install is needed.
+pub fn static_site_cmd() -> String {
+    let exe_name = if cfg!(windows) { "pyn.exe" } else { "pyn" };
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|current| current.with_file_name(exe_name))
+        .filter(|candidate| candidate.is_file());
+    let program = match exe {
+        Some(path) => quote_program(&path.to_string_lossy()),
+        None => "pyn".to_string(),
+    };
+    format!("{} serve-static --port {{port}} --dir .", program)
+}
+
+fn quote_program(path: &str) -> String {
+    if cfg!(windows) {
+        // Windows paths cannot contain '"'.
+        format!("\"{}\"", path)
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
     }
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
-        return false;
-    }
-    trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 pub fn is_valid_project_name(name: &str) -> bool {
@@ -720,6 +778,22 @@ max_memory_mb: 1024.0
     }
 
     #[test]
+    fn static_site_detection_produces_a_valid_project() {
+        let temp_dir = std::env::temp_dir().join(format!("pyn_static_detect_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("index.html"), "<h1>hi</h1>").unwrap();
+
+        let cfg = auto_detect_project_in_dir(&temp_dir).unwrap();
+        assert_eq!(cfg.runtime.as_deref(), Some("static"));
+        let cmd = cfg.cmd.as_deref().unwrap();
+        assert!(cmd.contains("serve-static") && cmd.contains("{port}"), "unexpected cmd: {}", cmd);
+        cfg.validate().unwrap();
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     fn invalid_projects_are_skipped_not_fatal() {
         let yaml = r#"
 projects:
@@ -750,6 +824,40 @@ projects:
         assert!(!cfg.projects.contains_key("broken"), "proxied project without a port is rejected");
         assert!(!cfg.projects.contains_key("web") && !cfg.projects.contains_key("dup"), "both owners of a duplicate port are rejected");
         assert_eq!(problems.len(), 3);
+    }
+
+    #[test]
+    fn public_ports_owned_by_the_daemon_are_rejected() {
+        let yaml = r#"
+ipc_port: 46800
+internal_port_range_start: 19000
+internal_port_range_end: 19999
+projects:
+  on_ipc:
+    cwd: /srv/a
+    port: 46800
+    cmd: node a.js
+  in_range:
+    cwd: /srv/b
+    port: 19005
+    cmd: node b.js
+  fine:
+    cwd: /srv/c
+    port: 8080
+    cmd: node c.js
+"#;
+        let mut cfg: PynConfig = serde_yaml::from_str(yaml).unwrap();
+        let problems = cfg.validate_and_normalize();
+        assert_eq!(cfg.projects.keys().collect::<Vec<_>>(), vec!["fine"]);
+        assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn invalid_internal_range_falls_back_to_defaults() {
+        let mut cfg: PynConfig = serde_yaml::from_str("internal_port_range_start: 20000\ninternal_port_range_end: 100\n").unwrap();
+        let problems = cfg.validate_and_normalize();
+        assert_eq!((cfg.internal_port_range_start, cfg.internal_port_range_end), (19000, 19999));
+        assert_eq!(problems.len(), 1);
     }
 
     #[test]

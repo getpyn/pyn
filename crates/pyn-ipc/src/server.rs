@@ -60,20 +60,6 @@ impl IpcServer {
     }
 }
 
-const MAX_IPC_BODY_SIZE: usize = 10 * 1024 * 1024; // 10 MB limit
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let res = a
-        .as_bytes()
-        .iter()
-        .zip(b.as_bytes())
-        .fold(0, |acc, (x, y)| acc | (x ^ y));
-    res == 0
-}
-
 fn constant_time_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
@@ -202,11 +188,6 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
                 send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
                 return;
             }
-            let project = body_json["project"].as_str().unwrap_or("").trim();
-            if !pyn_core::is_valid_project_name(project) {
-                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
-                return;
-            }
             match supervisor.start_project(project).await {
                 Ok(_) => send_response(&mut stream, 200, "OK", json!({"status": "started", "project": project})).await,
                 Err(e) => send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await,
@@ -218,22 +199,12 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
                 send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
                 return;
             }
-            let project = body_json["project"].as_str().unwrap_or("").trim();
-            if !pyn_core::is_valid_project_name(project) {
-                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
-                return;
-            }
             match supervisor.stop_project(project).await {
                 Ok(_) => send_response(&mut stream, 200, "OK", json!({"status": "stopped", "project": project})).await,
                 Err(e) => send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await,
             }
         }
         ("POST", "/restart") => {
-            let project = body_json["project"].as_str().unwrap_or("").trim();
-            if !pyn_core::is_valid_project_name(project) {
-                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
-                return;
-            }
             let project = body_json["project"].as_str().unwrap_or("").trim();
             if !pyn_core::is_valid_project_name(project) {
                 send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
@@ -261,11 +232,6 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
             }
         }
         ("POST", "/info") => {
-            let project = body_json["project"].as_str().unwrap_or("").trim();
-            if !pyn_core::is_valid_project_name(project) {
-                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
-                return;
-            }
             let project = body_json["project"].as_str().unwrap_or("").trim();
             if !pyn_core::is_valid_project_name(project) {
                 send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
@@ -309,10 +275,6 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
                         send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", name)})).await;
                         return;
                     }
-                    if !pyn_core::is_valid_project_name(&name) {
-                        send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", name)})).await;
-                        return;
-                    }
                     let reg = pyn_core::RegistryManager::new(None);
                     let _ = reg.register(&name, path);
                     match supervisor.add_project(cfg).await {
@@ -325,8 +287,6 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
         }
         ("POST", "/unlink") => {
             let project = body_json["project"].as_str().unwrap_or("").trim();
-            if !pyn_core::is_valid_project_name(project) {
-                send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
             if !pyn_core::is_valid_project_name(project) {
                 send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
                 return;
@@ -354,20 +314,6 @@ async fn send_response(stream: &mut TcpStream, code: u16, status: &str, body: se
         code, status, body_str.len(), body_str
     );
     let _ = stream.write_all(response.as_bytes()).await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_constant_time_eq() {
-        assert!(constant_time_eq("abcdef123456", "abcdef123456"));
-        assert!(!constant_time_eq("abcdef123456", "abcdef123457"));
-        assert!(!constant_time_eq("abcdef123456", "abcdef"));
-        assert!(!constant_time_eq("", "abcdef"));
-        assert!(constant_time_eq("", ""));
-    }
 }
 
 #[cfg(test)]

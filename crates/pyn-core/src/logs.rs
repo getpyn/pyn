@@ -43,6 +43,17 @@ impl RotatingLog {
         Ok(())
     }
 
+    /// Releases the file handle; the next write reopens it. Every write is already flushed, so
+    /// nothing is lost. Used for projects that are not running, so a stopped app holds no open
+    /// file (on Windows an open handle also blocks deleting or moving the log).
+    pub fn close(&mut self) {
+        self.file = None;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
     /// Writes one line marked as coming from PYN (hook start/finish, lifecycle events).
     pub async fn note(&mut self, text: &str) {
         let line = format!("[pyn] {}\n", text);
@@ -158,6 +169,19 @@ mod tests {
         assert!(backup_path(&path, 1).exists());
         assert!(backup_path(&path, 2).exists());
         assert!(!backup_path(&path, 3).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closed_log_reopens_on_the_next_write() {
+        let dir = temp_dir("close");
+        let path = dir.join("app.log");
+        let log = RotatingLog::shared(path.clone(), 10, 1);
+        log.lock().await.write(b"a\n").await.unwrap();
+        log.lock().await.close();
+        assert!(!log.lock().await.is_open());
+        log.lock().await.write(b"b\n").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nb\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

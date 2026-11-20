@@ -6,22 +6,19 @@ use pyn_ipc::ipc_call;
 use pyn_process::ProjectStatusDto;
 use serde_json::json;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
-enum GuiAction {
-    Trigger { endpoint: String, project: String },
-    PollStatus,
-    AddAndStart { config: Box<ProjectConfig> },
-}
+/// Upper bound for start/restart/stop from the GUI: pre_start hooks (default limit 600s), startup
+/// health checks and drains can legitimately take minutes. The daemon finishes the operation anyway.
+const LIFECYCLE_TIMEOUT_SECS: u64 = 900;
+/// Without new data, redraw only as often as the status is polled.
+const IDLE_REPAINT: Duration = Duration::from_millis(1500);
 
-enum GuiEvent {
-    StatusUpdate {
-        connected: bool,
-        projects: Vec<ProjectStatusDto>,
-    },
-    AddSuccess,
-    AddError(String),
+#[derive(Clone)]
+struct IpcTarget {
+    host: String,
+    port: u16,
+    token: Option<String>,
 }
 
 enum GuiAction {
@@ -40,8 +37,6 @@ enum GuiEvent {
 }
 
 pub struct PynGuiApp {
-    action_tx: Sender<GuiAction>,
-    event_rx: Receiver<GuiEvent>,
     action_tx: Sender<GuiAction>,
     event_rx: Receiver<GuiEvent>,
     projects: Vec<ProjectStatusDto>,
@@ -94,76 +89,67 @@ impl PynGuiApp {
         let worker_in_flight = Arc::clone(&poll_in_flight);
         let (event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
 
+        let cfg_ipc = IpcTarget { host: cfg.ipc_host.clone(), port: cfg.ipc_port, token: token.clone() };
         let bg_host = cfg.ipc_host;
         let bg_port = cfg.ipc_port;
         let bg_token = token;
 
-        // Dedicated background worker: prevents any network or IPC delays from stalling egui frame rendering
+        let repaint_ctx = cc.egui_ctx.clone();
+
+        // Status polls run on one worker thread; lifecycle calls (which can take minutes: hooks,
+        // health checks, drains) each get their own thread so polling never waits behind them.
         std::thread::spawn(move || {
+            let fetch_status = move || -> Option<Vec<ProjectStatusDto>> {
+                let val = ipc_call(&bg_host, bg_port, "GET", "/status", bg_token.as_deref(), None, 2).ok()?;
+                Some(
+                    val.get("projects")
+                        .and_then(|p| p.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| serde_json::from_value::<ProjectStatusDto>(item.clone()).ok())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                )
+            };
+            let ipc = cfg_ipc;
             while let Ok(action) = action_rx.recv() {
                 match action {
                     GuiAction::PollStatus => {
-                        let res = ipc_call(&bg_host, bg_port, "GET", "/status", bg_token.as_deref(), None, 2);
-                        let (connected, projects) = match res {
-                            Ok(val) => {
-                                let projs = val
-                                    .get("projects")
-                                    .and_then(|p| p.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|item| serde_json::from_value::<ProjectStatusDto>(item.clone()).ok())
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                (true, projs)
-                            }
-                            Err(_) => (false, Vec::new()),
+                        let event = match fetch_status() {
+                            Some(projects) => GuiEvent::StatusUpdate { connected: true, projects },
+                            None => GuiEvent::StatusUpdate { connected: false, projects: Vec::new() },
                         };
-                        let _ = event_tx.send(GuiEvent::StatusUpdate { connected, projects });
+                        let _ = event_tx.send(event);
                         worker_in_flight.store(false, Ordering::SeqCst);
+                        repaint_ctx.request_repaint();
                     }
                     GuiAction::Trigger { endpoint, project } => {
-                        let body = json!({ "project": project });
-                        let _ = ipc_call(&bg_host, bg_port, "POST", &endpoint, bg_token.as_deref(), Some(&body), 15);
-                        // Refresh status immediately after action
-                        if let Ok(val) = ipc_call(&bg_host, bg_port, "GET", "/status", bg_token.as_deref(), None, 2) {
-                            let projs = val
-                                .get("projects")
-                                .and_then(|p| p.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|item| serde_json::from_value::<ProjectStatusDto>(item.clone()).ok())
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let _ = event_tx.send(GuiEvent::StatusUpdate { connected: true, projects: projs });
-                        }
+                        let ipc = ipc.clone();
+                        std::thread::spawn(move || {
+                            let body = json!({ "project": project });
+                            // The next status poll shows the outcome (RUNNING / Failed / last error).
+                            let _ = ipc_call(&ipc.host, ipc.port, "POST", &endpoint, ipc.token.as_deref(), Some(&body), LIFECYCLE_TIMEOUT_SECS);
+                        });
                     }
                     GuiAction::AddAndStart { config } => {
-                        let name = config.name.clone();
-                        let body = serde_json::to_value(&config).unwrap_or(serde_json::Value::Null);
-                        match ipc_call(&bg_host, bg_port, "POST", "/add_project", bg_token.as_deref(), Some(&body), 5) {
-                            Ok(_) => {
-                                let start_body = json!({ "project": name });
-                                let _ = ipc_call(&bg_host, bg_port, "POST", "/start", bg_token.as_deref(), Some(&start_body), 15);
-                                let _ = event_tx.send(GuiEvent::AddSuccess);
-                                if let Ok(val) = ipc_call(&bg_host, bg_port, "GET", "/status", bg_token.as_deref(), None, 2) {
-                                    let projs = val
-                                        .get("projects")
-                                        .and_then(|p| p.as_array())
-                                        .map(|arr| {
-                                            arr.iter()
-                                                .filter_map(|item| serde_json::from_value::<ProjectStatusDto>(item.clone()).ok())
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    let _ = event_tx.send(GuiEvent::StatusUpdate { connected: true, projects: projs });
+                        let (ipc, event_tx, repaint_ctx) = (ipc.clone(), event_tx.clone(), repaint_ctx.clone());
+                        std::thread::spawn(move || {
+                            let name = config.name.clone();
+                            let body = serde_json::to_value(&config).unwrap_or(serde_json::Value::Null);
+                            match ipc_call(&ipc.host, ipc.port, "POST", "/add_project", ipc.token.as_deref(), Some(&body), 5) {
+                                Ok(_) => {
+                                    let _ = event_tx.send(GuiEvent::AddSuccess);
+                                    repaint_ctx.request_repaint();
+                                    let start_body = json!({ "project": name });
+                                    let _ = ipc_call(&ipc.host, ipc.port, "POST", "/start", ipc.token.as_deref(), Some(&start_body), LIFECYCLE_TIMEOUT_SECS);
+                                }
+                                Err(e) => {
+                                    let _ = event_tx.send(GuiEvent::AddError(e));
+                                    repaint_ctx.request_repaint();
                                 }
                             }
-                            Err(e) => {
-                                let _ = event_tx.send(GuiEvent::AddError(e));
-                            }
-                        }
+                        });
                     }
                 }
             }
@@ -189,7 +175,7 @@ impl PynGuiApp {
             form_error: None,
         };
 
-        let _ = app.action_tx.send(GuiAction::PollStatus);
+        app.poll_status();
         app
     }
 
@@ -211,24 +197,6 @@ fn paint_status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
 
 impl eframe::App for PynGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Drain incoming background events (non-blocking)
-        while let Ok(event) = self.event_rx.try_recv() {
-            match event {
-                GuiEvent::StatusUpdate { connected, projects } => {
-                    self.daemon_connected = connected;
-                    self.projects = projects;
-                }
-                GuiEvent::AddSuccess => {
-                    self.show_add_modal = false;
-                    self.form_name.clear();
-                    self.form_error = None;
-                }
-                GuiEvent::AddError(err) => {
-                    self.form_error = Some(err);
-                }
-            }
-        }
-
         // Drain incoming background events (non-blocking)
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
@@ -307,7 +275,6 @@ impl eframe::App for PynGuiApp {
                     });
                 } else {
                     let action_tx = self.action_tx.clone();
-                    let action_tx = self.action_tx.clone();
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         render_project_table(
                             ui,
@@ -315,10 +282,6 @@ impl eframe::App for PynGuiApp {
                             &mut self.active_health_modal,
                             &mut self.active_logs_modal,
                             |endpoint, name| {
-                                let _ = action_tx.send(GuiAction::Trigger {
-                                    endpoint: endpoint.to_string(),
-                                    project: name.to_string(),
-                                });
                                 let _ = action_tx.send(GuiAction::Trigger {
                                     endpoint: endpoint.to_string(),
                                     project: name.to_string(),
@@ -605,7 +568,7 @@ impl eframe::App for PynGuiApp {
                 });
         }
 
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(IDLE_REPAINT);
     }
 }
 

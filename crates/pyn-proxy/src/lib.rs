@@ -7,12 +7,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 /// Concurrent connections per public port.
 const MAX_CONNECTIONS: usize = 8192;
 const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per direction, per connection. 8 KiB matches tokio's own copy buffer and keeps a full proxy
+/// (MAX_CONNECTIONS) at ~128 MiB of buffers instead of ~256 MiB.
+const COPY_BUFFER_SIZE: usize = 8 * 1024;
+const LISTENER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct ProxySettings {
@@ -43,25 +48,38 @@ pub struct ProjectProxy {
     target_tx: watch::Sender<Option<Backend>>,
     connections: ConnectionCounts,
     cancel_token: CancellationToken,
+    /// Accept loop; it owns the listener, so the port is free once this task has finished.
+    accept_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ProjectProxy {
     pub async fn start(public_port: u16, proxy_protocol: bool, settings: &ProxySettings) -> Result<Self, std::io::Error> {
+        Self::start_with(public_port, proxy_protocol, settings, None, Arc::new(Mutex::new(HashMap::new()))).await
+    }
+
+    /// `initial_backend` and `connections` let a replacement listener keep routing to the current
+    /// instance and keep counting the connections the old listener accepted (so drains stay accurate).
+    async fn start_with(
+        public_port: u16,
+        proxy_protocol: bool,
+        settings: &ProxySettings,
+        initial_backend: Option<u16>,
+        connections: ConnectionCounts,
+    ) -> Result<Self, std::io::Error> {
         let addr: SocketAddr = format!("{}:{}", settings.bind_host, public_port)
             .parse()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let listener = TcpListener::bind(addr).await?;
         info!("Proxy listening on {}", addr);
 
-        let (target_tx, target_rx) = watch::channel(None::<Backend>);
+        let initial = initial_backend.map(|port| Backend { port, proxy_protocol });
+        let (target_tx, target_rx) = watch::channel(initial);
         let cancel_token = CancellationToken::new();
-        let connections: ConnectionCounts = Arc::new(Mutex::new(HashMap::new()));
         let loop_cancel = cancel_token.clone();
         let loop_connections = Arc::clone(&connections);
         let idle_timeout = settings.idle_timeout;
 
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
             let mut error_backoff = Duration::from_millis(50);
             loop {
@@ -107,7 +125,18 @@ impl ProjectProxy {
             debug!("Proxy loop on port {} stopped", public_port);
         });
 
-        Ok(Self { public_port, proxy_protocol, target_tx, connections, cancel_token })
+        Ok(Self {
+            public_port,
+            proxy_protocol,
+            target_tx,
+            connections,
+            cancel_token,
+            accept_task: Mutex::new(Some(accept_task)),
+        })
+    }
+
+    fn current_backend_port(&self) -> Option<u16> {
+        self.target_tx.borrow().map(|b| b.port)
     }
 
     /// Routes all new connections to `port` (or rejects them with `None`). Open connections keep their backend.
@@ -128,6 +157,18 @@ impl ProjectProxy {
 
     pub fn stop(&self) {
         self.cancel_token.cancel();
+    }
+
+    /// Stops accepting and waits until the listener is closed, so the port can be bound again at once.
+    /// Connections already accepted keep running until they finish or go idle.
+    pub async fn close(&self) {
+        self.cancel_token.cancel();
+        let task = self.accept_task.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(task) = task {
+            if tokio::time::timeout(LISTENER_CLOSE_TIMEOUT, task).await.is_err() {
+                warn!("Proxy listener on port {} did not close within {:?}", self.public_port, LISTENER_CLOSE_TIMEOUT);
+            }
+        }
     }
 }
 
@@ -159,8 +200,7 @@ async fn handle_connection(
     backend: Backend,
     idle_timeout: Duration,
 ) -> std::io::Result<()> {
-    let target = SocketAddr::from(([127, 0, 0, 1], backend.port));
-    let mut server = tokio::time::timeout(BACKEND_CONNECT_TIMEOUT, TcpStream::connect(target))
+    let mut server = tokio::time::timeout(BACKEND_CONNECT_TIMEOUT, connect_backend(backend.port))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "backend connect timed out"))??;
     let _ = client.set_nodelay(true);
@@ -173,6 +213,17 @@ async fn handle_connection(
 
     copy_with_idle_timeout(client, server, idle_timeout).await;
     Ok(())
+}
+
+/// The app on 127.0.0.1, or on [::1] when it listens only on the IPv6 loopback
+/// (e.g. Node 17+ bound to "localhost"). Returns the IPv4 error if both fail.
+async fn connect_backend(port: u16) -> std::io::Result<TcpStream> {
+    match TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await {
+        Ok(stream) => Ok(stream),
+        Err(v4_error) => TcpStream::connect(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))
+            .await
+            .map_err(|_| v4_error),
+    }
 }
 
 /// PROXY protocol v1 header (haproxy spec), understood by gunicorn `--proxy-protocol`, nginx, HAProxy...
@@ -211,7 +262,7 @@ async fn copy_with_idle_timeout(client: TcpStream, server: TcpStream, idle: Dura
 }
 
 async fn pipe(mut reader: OwnedReadHalf, mut writer: OwnedWriteHalf, last_activity: Arc<AtomicU64>, started: Instant) {
-    let mut buf = vec![0u8; 16 * 1024];
+    let mut buf = vec![0u8; COPY_BUFFER_SIZE];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
@@ -248,17 +299,41 @@ impl ProxyManager {
         self.proxies.lock().unwrap_or_else(|p| p.into_inner()).get(project_name).cloned()
     }
 
-    /// Binds the project's public port if it isn't bound yet. Never changes the current backend.
+    /// Binds the project's public port if it isn't bound yet. Never changes the current backend:
+    /// when the public port or protocol changed, the new listener keeps routing to the current
+    /// instance and shares the old listener's connection counts, so a later drain still waits for them.
     pub async fn ensure_proxy(&self, project_name: &str, public_port: u16, proxy_protocol: bool) -> Result<(), std::io::Error> {
-        if let Some(existing) = self.get(project_name) {
-            if existing.public_port == public_port && existing.proxy_protocol == proxy_protocol {
-                return Ok(());
-            }
-            // The public port (or protocol) changed in the config: replace the listener.
-            self.remove_proxy(project_name).await;
+        let Some(existing) = self.get(project_name) else {
+            let proxy = Arc::new(ProjectProxy::start(public_port, proxy_protocol, &self.settings).await?);
+            self.proxies.lock().unwrap_or_else(|p| p.into_inner()).insert(project_name.to_string(), proxy);
+            return Ok(());
+        };
+        if existing.public_port == public_port && existing.proxy_protocol == proxy_protocol {
+            return Ok(());
         }
-        let proxy = Arc::new(ProjectProxy::start(public_port, proxy_protocol, &self.settings).await?);
-        self.proxies.lock().unwrap_or_else(|p| p.into_inner()).insert(project_name.to_string(), proxy);
+
+        let backend = existing.current_backend_port();
+        let connections = Arc::clone(&existing.connections);
+        if existing.public_port == public_port {
+            // Same port, new protocol: the old listener must be gone before the port can be bound again.
+            existing.close().await;
+        }
+        // A different port is bound before the old listener closes, so a failed bind leaves the project as it was.
+        let replacement = ProjectProxy::start_with(public_port, proxy_protocol, &self.settings, backend, connections).await;
+        let proxy = match replacement {
+            Ok(proxy) => Arc::new(proxy),
+            Err(e) => {
+                if existing.public_port == public_port {
+                    self.proxies.lock().unwrap_or_else(|p| p.into_inner()).remove(project_name);
+                }
+                return Err(e);
+            }
+        };
+        let old = self.proxies.lock().unwrap_or_else(|p| p.into_inner()).insert(project_name.to_string(), proxy);
+        if let Some(old) = old {
+            old.close().await;
+        }
+        info!("Proxy for '{}' moved from port {} to {}", project_name, existing.public_port, public_port);
         Ok(())
     }
 
@@ -286,11 +361,16 @@ impl ProxyManager {
         }
     }
 
+    /// Closes the project's public port. Returns once the port can be bound again.
     pub async fn remove_proxy(&self, project_name: &str) {
         let removed = self.proxies.lock().unwrap_or_else(|p| p.into_inner()).remove(project_name);
         if let Some(proxy) = removed {
-            proxy.stop();
+            proxy.close().await;
         }
+    }
+
+    pub fn has_proxy(&self, project_name: &str) -> bool {
+        self.get(project_name).is_some()
     }
 }
 
@@ -361,5 +441,92 @@ mod tests {
         let mut buf = [0u8; 1];
         let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf)).await.unwrap().unwrap();
         assert_eq!(n, 0, "proxy should close the idle connection");
+    }
+
+    async fn echo_backend() -> u16 {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = backend.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = socket.read(&mut buf).await {
+                        if n == 0 || socket.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    async fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    }
+
+    async fn round_trip(port: u16) -> TcpStream {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut reply)).await.unwrap().unwrap();
+        assert_eq!(&reply, b"ping");
+        client
+    }
+
+    #[tokio::test]
+    async fn moving_the_public_port_keeps_backend_and_connection_counts() {
+        let backend_port = echo_backend().await;
+        let (old_port, new_port) = (free_port().await, free_port().await);
+        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) });
+        manager.ensure_proxy("app", old_port, false).await.unwrap();
+        manager.swap_target("app", Some(backend_port)).await;
+        let open_on_old = round_trip(old_port).await;
+
+        manager.ensure_proxy("app", new_port, false).await.unwrap();
+        let _open_on_new = round_trip(new_port).await;
+        assert_eq!(manager.active_connections("app", backend_port), 2, "old listener's connection is still counted");
+        assert!(TcpStream::connect(("127.0.0.1", old_port)).await.is_err(), "old port is closed");
+
+        drop(open_on_old);
+        manager.remove_proxy("app").await;
+    }
+
+    #[tokio::test]
+    async fn forwards_to_an_app_listening_only_on_ipv6_loopback() {
+        let Ok(backend) = TcpListener::bind("[::1]:0").await else {
+            return; // host without IPv6
+        };
+        let backend_port = backend.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = socket.read(&mut buf).await {
+                        if n == 0 || socket.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let public_port = free_port().await;
+        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) });
+        manager.ensure_proxy("v6", public_port, false).await.unwrap();
+        manager.swap_target("v6", Some(backend_port)).await;
+        let _client = round_trip(public_port).await;
+        manager.remove_proxy("v6").await;
+    }
+
+    #[tokio::test]
+    async fn removed_proxy_releases_the_port_immediately() {
+        let port = free_port().await;
+        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) });
+        manager.ensure_proxy("app", port, false).await.unwrap();
+        manager.remove_proxy("app").await;
+        assert!(!manager.has_proxy("app"));
+        // Rebinding right away must work (stop + start of a project).
+        manager.ensure_proxy("app", port, false).await.unwrap();
+        manager.remove_proxy("app").await;
     }
 }

@@ -62,7 +62,7 @@ impl RunningProcess {
             None => cmd_str.to_string(),
         };
 
-        let mut env = config.resolved_env();
+        let mut env = resolved_env(config).await?;
         if let Some(p) = internal_port {
             env.insert("PORT".to_string(), p.to_string());
         }
@@ -99,13 +99,15 @@ impl RunningProcess {
             }
             #[cfg(windows)]
             job_for_waiter.terminate();
+            // Publish the exit before touching the log: the log lock may be held by an output pump
+            // (or a slow disk), and the supervisor must learn about the exit without waiting for it.
+            let _ = exit_tx.send(true);
             let description = match &status {
                 Ok(s) => format!("exited ({})", s),
                 Err(e) => format!("exit status unavailable: {}", e),
             };
             info!("[{}] Process {} {}", name, pid, description);
             log.lock().await.note(&format!("pid {} {}", pid, description)).await;
-            let _ = exit_tx.send(true);
         });
 
         Ok(Self {
@@ -131,6 +133,13 @@ impl RunningProcess {
     pub async fn wait_exit(&self) {
         let mut rx = self.exit_rx.clone();
         let _ = rx.wait_for(|exited| *exited).await;
+    }
+
+    /// Working set of the whole tree, read from the instance's Job Object (blocking Win32 calls:
+    /// call from `spawn_blocking`).
+    #[cfg(windows)]
+    pub fn tree_memory_bytes(&self) -> Option<u64> {
+        self.job.working_set_bytes().ok()
     }
 
     /// Immediately kills the whole tree (SIGKILL to the process group / TerminateJobObject).
@@ -179,6 +188,17 @@ impl Drop for RunningProcess {
             self.kill_tree();
         }
     }
+}
+
+/// The app environment; reading `env_file` is file I/O, so it runs on the blocking pool.
+async fn resolved_env(config: &ProjectConfig) -> std::io::Result<HashMap<String, String>> {
+    if config.env_file.is_none() {
+        return Ok(config.resolved_env());
+    }
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || config.resolved_env())
+        .await
+        .map_err(|e| std::io::Error::other(format!("loading env_file failed: {}", e)))
 }
 
 /// Runs `cmd` through the platform shell in its own process group (Unix) or Job Object (Windows),
@@ -233,7 +253,7 @@ fn spawn_contained(
             let job = JobObject::new(max_job_bytes)?;
             let handle = child.raw_handle().ok_or_else(|| std::io::Error::other("no process handle"))?;
             job.assign(handle)?;
-            resume_process(pid)?;
+            resume_process(handle, pid)?;
             Ok(Arc::new(job))
         };
         match contain(&child) {
@@ -253,7 +273,7 @@ pub async fn run_hook(kind: &str, cmd: &str, config: &ProjectConfig, log: &Share
     info!("[{}] Running {} hook: {}", config.name, kind, cmd);
     log.lock().await.note(&format!("{} hook: {}", kind, cmd)).await;
 
-    let env = config.resolved_env();
+    let env = resolved_env(config).await.map_err(|e| format!("{} hook: {}", kind, e))?;
     let Contained { mut child, pid, #[cfg(windows)] job } =
         spawn_contained(cmd, &config.cwd, &env, None).map_err(|e| format!("{} hook could not start: {}", kind, e))?;
 
@@ -291,4 +311,38 @@ pub async fn run_hook(kind: &str, cmd: &str, config: &ProjectConfig, log: &Share
     };
     log.lock().await.note(&summary).await;
     result
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn contained_tree_is_resumed_listed_measured_and_killed() {
+        // cmd.exe starts ping.exe: a child only appears if the suspended process was resumed.
+        let Contained { mut child, pid, job } =
+            spawn_contained("ping -n 30 127.0.0.1 >NUL", "", &HashMap::new(), None).unwrap();
+
+        let mut members = Vec::new();
+        for _ in 0..50 {
+            members = job.process_ids().unwrap();
+            if members.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(members.contains(&pid), "the job lists the root process");
+        assert!(members.len() >= 2, "the child was started, so the process was resumed: {:?}", members);
+        assert!(job.working_set_bytes().unwrap() > 0);
+
+        job.terminate();
+        tokio::time::timeout(Duration::from_secs(10), child.wait()).await.unwrap().unwrap();
+        for _ in 0..50 {
+            if job.process_ids().unwrap().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("job still has processes after terminate: {:?}", job.process_ids().unwrap());
+    }
 }

@@ -115,7 +115,10 @@ pub async fn run_daemon_inner(
             tokio::spawn(async {
                 loop {
                     tokio::time::sleep(Duration::from_secs(5)).await;
-                    pyn_process::unix_proc::reap_foreign_zombies();
+                    // Reads every /proc/<pid>/stat: blocking file I/O, kept off the async workers.
+                    if let Err(e) = tokio::task::spawn_blocking(pyn_process::unix_proc::reap_foreign_zombies).await {
+                        warn!("Zombie reaper task failed: {}", e);
+                    }
                 }
             });
         }
@@ -129,7 +132,11 @@ pub async fn run_daemon_inner(
         bind_host: config.proxy_bind_host.clone(),
         idle_timeout: Duration::from_secs(config.proxy_idle_timeout.max(1)),
     }));
-    let port_allocator = PortAllocator::new(config.internal_port_range_start, config.internal_port_range_end, Default::default());
+    let port_allocator = PortAllocator::new(
+        config.internal_port_range_start,
+        config.internal_port_range_end,
+        std::collections::HashSet::from([config.ipc_port]),
+    );
     let shutdown_timeout = Duration::from_secs(config.shutdown_timeout.max(1));
     let project_configs: HashMap<String, ProjectConfig> = config.projects.clone();
 
@@ -151,8 +158,8 @@ pub async fn run_daemon_inner(
             let sup = Arc::clone(&supervisor);
             let name = name.clone();
             tokio::spawn(async move {
-                if let Err(e) = sup.start_project(&name).await {
-                    error!("Auto-start of '{}' failed: {}", name, e);
+                if let Err(e) = sup.autostart_project(&name).await {
+                    error!("Auto-start of '{}' failed: {} (retrying with backoff)", name, e);
                 }
             });
         }
