@@ -1,718 +1,1000 @@
-use egui::{Align, Color32, Layout, RichText, Vec2};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use pyn_core::{get_default_config_path, get_or_create_auth_token, ProjectConfig, PynConfig};
-use pyn_ipc::ipc_call;
-use pyn_process::ProjectStatusDto;
-use serde_json::json;
-use std::sync::mpsc::{Receiver, Sender};
+//! PYN Manager: projects on the left, the selected project's details on the right.
+//! All daemon and disk work goes through `worker`; this file only draws and reacts to events.
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-/// Upper bound for start/restart/stop from the GUI: pre_start hooks (default limit 600s), startup
-/// health checks and drains can legitimately take minutes. The daemon finishes the operation anyway.
-const LIFECYCLE_TIMEOUT_SECS: u64 = 900;
-/// Without new data, redraw only as often as the status is polled.
-const IDLE_REPAINT: Duration = Duration::from_millis(1500);
-/// Warn-only memory alerts (GitHub-dark "attention" amber, matching the dashboard palette).
-const ALERT_AMBER: Color32 = Color32::from_rgb(210, 153, 34);
+use egui::{pos2, Align, Align2, FontId, Layout, Rect, RichText, Rounding, Sense, Stroke, Ui, Vec2};
+use pyn_core::{get_default_config_path, PynConfig};
+use pyn_process::ProjectStatusDto;
 
-#[derive(Clone)]
-struct IpcTarget {
-    host: String,
-    port: u16,
-    token: Option<String>,
+use crate::icons::{self, Icon};
+use crate::project_settings::{ProjectSettingsDialog, ProjectSettingsOutcome};
+use crate::service::{ServiceInfo, ServiceOp, ServiceState};
+use crate::settings::{SettingsDialog, SettingsOutcome};
+use crate::theme;
+use crate::wizard::{AddWizard, WizardOutcome};
+use crate::worker::{Action, AddResult, DaemonLink, Event, Verb, Worker};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// The system service's state is checked this often (a cheap local query).
+const SERVICE_POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Extra time on top of the daemon's own shutdown deadline before a stop is reported as still running.
+const STOP_GRACE: Duration = Duration::from_secs(30);
+/// The selected project's output is re-read this often while it runs.
+const LOG_REFRESH: Duration = Duration::from_secs(3);
+const TOAST_LIFETIME: Duration = Duration::from_secs(6);
+/// Memory samples kept per project for the graph: one per poll, about three minutes.
+const MEMORY_HISTORY: usize = 120;
+const LIST_WIDTH: f32 = 290.0;
+/// Uptime and toasts change without new data, so redraw at least this often.
+const IDLE_REPAINT: Duration = Duration::from_secs(1);
+
+struct Toast {
+    text: String,
+    ok: bool,
+    shown_at: Instant,
 }
 
-enum GuiAction {
-    Trigger { endpoint: String, project: String },
-    PollStatus,
-    AddAndStart { config: Box<ProjectConfig> },
-}
-
-enum GuiEvent {
-    StatusUpdate {
-        connected: bool,
-        projects: Vec<ProjectStatusDto>,
-    },
-    AddSuccess,
-    AddError(String),
+struct LogView {
+    project: String,
+    text: Result<String, String>,
 }
 
 pub struct PynGuiApp {
-    action_tx: Sender<GuiAction>,
-    event_rx: Receiver<GuiEvent>,
+    worker: Worker,
+    config: PynConfig,
+    link: DaemonLink,
     projects: Vec<ProjectStatusDto>,
-    daemon_connected: bool,
     last_poll: Instant,
-    /// Set while a status poll is queued or running, so polls never pile up when the daemon is slow.
-    poll_in_flight: Arc<AtomicBool>,
-    active_health_modal: Option<ProjectStatusDto>,
-    active_logs_modal: Option<(String, String)>,
-    show_add_modal: bool,
-    logo_texture: egui::TextureHandle,
-
-    // Form fields
-    form_name: String,
-    form_port: String,
-    form_cmd: String,
-    form_cwd: String,
-    form_health: String,
-    form_is_docker: bool,
-    form_error: Option<String>,
+    selected: Option<String>,
+    search: String,
+    memory: HashMap<String, VecDeque<f32>>,
+    log: Option<LogView>,
+    log_requested: Option<(String, Instant)>,
+    /// Projects with a start/stop/restart/remove in flight.
+    busy: HashSet<String>,
+    toasts: Vec<Toast>,
+    wizard: Option<AddWizard>,
+    confirm_remove: Option<String>,
+    logo: egui::TextureHandle,
+    /// The daemon's system service (Windows service / systemd unit).
+    service: ServiceInfo,
+    /// A start/stop/restart of the service is in progress.
+    service_busy: bool,
+    last_service_query: Instant,
+    /// Stop or restart of the daemon waiting for confirmation.
+    confirm_daemon: Option<ServiceOp>,
+    settings: Option<SettingsDialog>,
+    project_settings: Option<ProjectSettingsDialog>,
 }
 
 impl PynGuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let cfg_path = get_default_config_path();
-        let cfg = PynConfig::load_from_file(cfg_path).unwrap_or_default();
-        let token = get_or_create_auth_token().ok();
+        theme::apply(&cc.egui_ctx);
+        let config = PynConfig::load_from_file(get_default_config_path()).unwrap_or_default();
+        let worker = Worker::start(&config, cc.egui_ctx.clone());
+        worker.poll();
+        worker.query_service();
+        Self {
+            worker,
+            config,
+            link: DaemonLink::Connecting,
+            projects: Vec::new(),
+            last_poll: Instant::now(),
+            selected: None,
+            search: String::new(),
+            memory: HashMap::new(),
+            log: None,
+            log_requested: None,
+            busy: HashSet::new(),
+            toasts: Vec::new(),
+            wizard: None,
+            confirm_remove: None,
+            logo: load_logo(&cc.egui_ctx),
+            service: ServiceInfo { state: ServiceState::Unknown, auto_start: None },
+            service_busy: false,
+            last_service_query: Instant::now(),
+            confirm_daemon: None,
+            settings: None,
+            project_settings: None,
+        }
+    }
 
-        // Load logo with white background for maximum contrast in header
-        let logo_raw = include_bytes!("../../../assets/logo.png");
-        let logo_texture = if let Ok(img) = image::load_from_memory(logo_raw) {
-            let rgba = img.to_rgba8();
-            let (w, h) = rgba.dimensions();
-            let mut white_pixels = Vec::with_capacity((w * h * 4) as usize);
-            for p in rgba.pixels() {
-                let a = p[3] as f32 / 255.0;
-                let r = ((p[0] as f32 * a) + (255.0 * (1.0 - a))) as u8;
-                let g = ((p[1] as f32 * a) + (255.0 * (1.0 - a))) as u8;
-                let b = ((p[2] as f32 * a) + (255.0 * (1.0 - a))) as u8;
-                white_pixels.extend_from_slice(&[r, g, b, 255]);
-            }
-            let color_image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &white_pixels);
-            cc.egui_ctx.load_texture("pyn_logo_white", color_image, Default::default())
-        } else {
-            cc.egui_ctx.load_texture("pyn_logo_white", egui::ColorImage::example(), Default::default())
+    /// Start, stop and restart are confirmed first; the start-with-the-system toggle applies directly.
+    fn request_service(&mut self, op: ServiceOp) {
+        match op {
+            ServiceOp::Start | ServiceOp::Stop | ServiceOp::Restart => self.confirm_daemon = Some(op),
+            ServiceOp::SetAutoStart(_) => self.run_service(op),
+        }
+    }
+
+    fn run_service(&mut self, op: ServiceOp) {
+        self.service_busy = true;
+        let stop_timeout = Duration::from_secs(self.config.shutdown_timeout) + STOP_GRACE;
+        self.worker.send(Action::Service { op, stop_timeout });
+    }
+
+    /// A project now exists: close the wizard, select it, and report how its start went.
+    fn project_added(&mut self, project: String, result: Result<String, String>) {
+        self.wizard = None;
+        self.selected = Some(project);
+        self.toast(result);
+        self.poll_now();
+    }
+
+    fn open_project_settings(&mut self, project: &str) {
+        self.project_settings = Some(ProjectSettingsDialog::new(project.to_string()));
+        self.worker.send(Action::LoadProjectInfo { project: project.to_string() });
+    }
+
+    fn poll_now(&mut self) {
+        self.last_poll = Instant::now();
+        self.worker.poll();
+    }
+
+    fn toast(&mut self, result: Result<String, String>) {
+        let (text, ok) = match result {
+            Ok(text) => (text, true),
+            Err(text) => (text, false),
         };
+        self.toasts.push(Toast { text, ok, shown_at: Instant::now() });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
 
-        let (action_tx, action_rx) = std::sync::mpsc::channel::<GuiAction>();
-        let poll_in_flight = Arc::new(AtomicBool::new(false));
-        let worker_in_flight = Arc::clone(&poll_in_flight);
-        let (event_tx, event_rx) = std::sync::mpsc::channel::<GuiEvent>();
+    fn project(&self, name: &str) -> Option<&ProjectStatusDto> {
+        self.projects.iter().find(|p| p.name == name)
+    }
 
-        let cfg_ipc = IpcTarget { host: cfg.ipc_host.clone(), port: cfg.ipc_port, token: token.clone() };
-        let bg_host = cfg.ipc_host;
-        let bg_port = cfg.ipc_port;
-        let bg_token = token;
+    fn run(&mut self, verb: Verb, project: &str) {
+        self.busy.insert(project.to_string());
+        self.worker.send(Action::Lifecycle { verb, project: project.to_string() });
+    }
 
-        let repaint_ctx = cc.egui_ctx.clone();
-
-        // Status polls run on one worker thread; lifecycle calls (which can take minutes: hooks,
-        // health checks, drains) each get their own thread so polling never waits behind them.
-        std::thread::spawn(move || {
-            let fetch_status = move || -> Option<Vec<ProjectStatusDto>> {
-                let val = ipc_call(&bg_host, bg_port, "GET", "/status", bg_token.as_deref(), None, 2).ok()?;
-                Some(
-                    val.get("projects")
-                        .and_then(|p| p.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|item| serde_json::from_value::<ProjectStatusDto>(item.clone()).ok())
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                )
-            };
-            let ipc = cfg_ipc;
-            while let Ok(action) = action_rx.recv() {
-                match action {
-                    GuiAction::PollStatus => {
-                        let event = match fetch_status() {
-                            Some(projects) => GuiEvent::StatusUpdate { connected: true, projects },
-                            None => GuiEvent::StatusUpdate { connected: false, projects: Vec::new() },
-                        };
-                        let _ = event_tx.send(event);
-                        worker_in_flight.store(false, Ordering::SeqCst);
-                        repaint_ctx.request_repaint();
-                    }
-                    GuiAction::Trigger { endpoint, project } => {
-                        let ipc = ipc.clone();
-                        std::thread::spawn(move || {
-                            let body = json!({ "project": project });
-                            // The next status poll shows the outcome (RUNNING / Failed / last error).
-                            let _ = ipc_call(&ipc.host, ipc.port, "POST", &endpoint, ipc.token.as_deref(), Some(&body), LIFECYCLE_TIMEOUT_SECS);
-                        });
-                    }
-                    GuiAction::AddAndStart { config } => {
-                        let (ipc, event_tx, repaint_ctx) = (ipc.clone(), event_tx.clone(), repaint_ctx.clone());
-                        std::thread::spawn(move || {
-                            let name = config.name.clone();
-                            let body = serde_json::to_value(&config).unwrap_or(serde_json::Value::Null);
-                            match ipc_call(&ipc.host, ipc.port, "POST", "/add_project", ipc.token.as_deref(), Some(&body), 5) {
-                                Ok(_) => {
-                                    let _ = event_tx.send(GuiEvent::AddSuccess);
-                                    repaint_ctx.request_repaint();
-                                    let start_body = json!({ "project": name });
-                                    let _ = ipc_call(&ipc.host, ipc.port, "POST", "/start", ipc.token.as_deref(), Some(&start_body), LIFECYCLE_TIMEOUT_SECS);
-                                }
-                                Err(e) => {
-                                    let _ = event_tx.send(GuiEvent::AddError(e));
-                                    repaint_ctx.request_repaint();
-                                }
+    fn handle_events(&mut self) {
+        while let Ok(event) = self.worker.events.try_recv() {
+            match event {
+                Event::Status { link, projects } => {
+                    self.link = link;
+                    for project in &projects {
+                        if let Some(mb) = project.memory_mb {
+                            let history = self.memory.entry(project.name.clone()).or_default();
+                            history.push_back(mb as f32);
+                            if history.len() > MEMORY_HISTORY {
+                                history.pop_front();
                             }
-                        });
+                        }
+                    }
+                    self.memory.retain(|name, _| projects.iter().any(|p| &p.name == name));
+                    self.projects = projects;
+                    let selection_exists = self.selected.as_ref().is_some_and(|s| self.projects.iter().any(|p| &p.name == s));
+                    if !selection_exists {
+                        self.selected = self.projects.first().map(|p| p.name.clone());
+                    }
+                }
+                Event::Done { project, result } => {
+                    self.busy.remove(&project);
+                    self.toast(result);
+                    self.poll_now();
+                }
+                Event::Log { project, text } => {
+                    self.log = Some(LogView { project, text });
+                }
+                Event::Added { project, result } => match result {
+                    // The project exists in both of these cases: close the wizard and show the project.
+                    AddResult::Added(message) => self.project_added(project, Ok(message)),
+                    AddResult::NotStarted(error) => self.project_added(project, Err(error)),
+                    AddResult::Failed(error) => match self.wizard.as_mut() {
+                        Some(wizard) => {
+                            wizard.busy = false;
+                            wizard.error = Some(error);
+                        }
+                        None => self.toast(Err(error)),
+                    },
+                },
+                Event::Service(info) => self.service = info,
+                Event::ServiceDone(result) => {
+                    self.service_busy = false;
+                    self.toast(result);
+                    self.poll_now();
+                }
+                Event::ProjectInfo { project, result } => {
+                    if let Some(dialog) = self.project_settings.as_mut().filter(|d| d.project == project) {
+                        dialog.loaded(*result);
+                    }
+                }
+                Event::ProjectSaved { project, result } => {
+                    let dialog = self.project_settings.as_mut().filter(|d| d.project == project);
+                    match (result, dialog) {
+                        (Ok(message), _) => {
+                            self.project_settings = None;
+                            self.toast(Ok(message));
+                            self.poll_now();
+                        }
+                        (Err(error), Some(dialog)) => {
+                            dialog.busy = false;
+                            dialog.error = Some(error);
+                        }
+                        (Err(error), None) => self.toast(Err(error)),
+                    }
+                }
+                Event::GlobalSaved(result) => {
+                    self.service_busy = false;
+                    match (&result, self.settings.as_mut()) {
+                        (Ok(_), Some(dialog)) => dialog.saved(),
+                        (Err(error), Some(dialog)) => {
+                            dialog.busy = false;
+                            dialog.error = Some(error.clone());
+                        }
+                        _ => {}
+                    }
+                    if result.is_ok() {
+                        // Show what was just written (reserved ports etc.).
+                        self.config = PynConfig::load_from_file(get_default_config_path()).unwrap_or_default();
+                    }
+                    self.toast(result);
+                    self.poll_now();
+                }
+                Event::DaemonLog(text) => {
+                    if let Some(dialog) = self.settings.as_mut() {
+                        dialog.daemon_log = Some(text);
+                    }
+                }
+                Event::CompletionDone(result) => {
+                    if let Some(dialog) = self.settings.as_mut() {
+                        dialog.completion_busy = false;
+                        dialog.completion_output = Some(result);
                     }
                 }
             }
-        });
+        }
+    }
 
-        let mut app = Self {
-            action_tx,
-            event_rx,
-            projects: Vec::new(),
-            daemon_connected: false,
-            last_poll: Instant::now() - Duration::from_secs(10), // poll immediately
-            poll_in_flight,
-            active_health_modal: None,
-            active_logs_modal: None,
-            show_add_modal: false,
-            logo_texture,
-            form_name: String::new(),
-            form_port: "3000".to_string(),
-            form_cmd: "node dist/index.js".to_string(),
-            form_cwd: ".".to_string(),
-            form_health: "/healthz".to_string(),
-            form_is_docker: false,
-            form_error: None,
+    /// Reads the selected project's output when the selection changes, and every few seconds while it runs.
+    fn refresh_log_if_due(&mut self) {
+        let Some(name) = self.selected.clone() else { return };
+        let shown = self.log.as_ref().is_some_and(|l| l.project == name);
+        let running = self.project(&name).is_some_and(|p| p.status == "RUNNING");
+        let due = match &self.log_requested {
+            Some((requested, at)) => requested != &name || (running && at.elapsed() >= LOG_REFRESH),
+            None => true,
+        };
+        if due && (!shown || running) {
+            self.log_requested = Some((name.clone(), Instant::now()));
+            self.worker.send(Action::LoadLog { project: name });
+        }
+    }
+
+    fn header(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("header")
+            .exact_height(58.0)
+            .frame(egui::Frame::none().fill(theme::SURFACE).inner_margin(egui::Margin::symmetric(18.0, 0.0)))
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(26.0)).rounding(Rounding::same(6.0)));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("PYN").size(19.0).strong());
+                    ui.label(RichText::new("Process You Need").size(13.0).color(theme::MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let online = self.link == DaemonLink::Online;
+                        if theme::primary_button(ui, "+  Add project", online)
+                            .on_disabled_hover_text("The daemon must be running to add projects")
+                            .clicked()
+                        {
+                            self.wizard = Some(AddWizard::new());
+                        }
+                    });
+                });
+            });
+    }
+
+    fn project_list(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("projects")
+            .exact_width(LIST_WIDTH)
+            .resizable(false)
+            .frame(egui::Frame::none().fill(theme::SURFACE).inner_margin(egui::Margin::same(12.0)))
+            .show(ctx, |ui| {
+                const FOOTER_HEIGHT: f32 = 48.0;
+                ui.add(theme::input(&mut self.search).hint_text("Search projects").desired_width(f32::INFINITY));
+                ui.add_space(6.0);
+                let filter = self.search.trim().to_lowercase();
+                let mut clicked = None;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height((ui.available_height() - FOOTER_HEIGHT).max(40.0))
+                    .show(ui, |ui| {
+                        if self.link != DaemonLink::Online {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Projects appear here while the daemon runs.").size(12.0).color(theme::FAINT));
+                        }
+                        for project in self.projects.iter().filter(|p| filter.is_empty() || p.name.to_lowercase().contains(&filter)) {
+                            let selected = self.selected.as_deref() == Some(project.name.as_str());
+                            if project_row(ui, project, selected, self.busy.contains(&project.name)).clicked() {
+                                clicked = Some(project.name.clone());
+                            }
+                        }
+                    });
+                if clicked.is_some() {
+                    self.selected = clicked;
+                }
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    self.sidebar_footer(ui);
+                    ui.separator();
+                });
+            });
+    }
+
+    /// Bottom of the sidebar: daemon status dot and counts on the left; restart, stop/start and settings on the right.
+    fn sidebar_footer(&mut self, ui: &mut Ui) {
+        let (color, status, pulse) = daemon_indicator(self.link, self.service.state);
+        let focused = ui.input(|i| i.focused);
+        let installed = !matches!(self.service.state, ServiceState::NotInstalled | ServiceState::Unknown);
+        let steady = !self.service_busy && matches!(self.service.state, ServiceState::Running | ServiceState::Stopped);
+        let running = self.service.state == ServiceState::Running;
+        let why_disabled = if !installed {
+            "No PYN service is installed on this machine"
+        } else if self.service_busy {
+            "Working…"
+        } else {
+            "Wait until the daemon has started or stopped"
         };
 
-        app.poll_status();
-        app
+        ui.horizontal(|ui| {
+            icons::status_dot(ui, color, pulse && focused).on_hover_text(status);
+            let summary = if self.link == DaemonLink::Online {
+                let up = self.projects.iter().filter(|p| p.status == "RUNNING").count();
+                format!("{} projects · {} running", self.projects.len(), up)
+            } else {
+                status.to_string()
+            };
+            ui.label(RichText::new(summary).size(12.0).color(theme::FAINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icons::icon_button(ui, Icon::Gear, "Settings", true).clicked() {
+                    self.settings = Some(SettingsDialog::new(&self.config));
+                }
+                if running {
+                    let tip = if steady { "Stop the daemon" } else { why_disabled };
+                    if icons::icon_button(ui, Icon::Stop, tip, steady).clicked() {
+                        self.request_service(ServiceOp::Stop);
+                    }
+                } else {
+                    let tip = if steady { "Start the daemon" } else { why_disabled };
+                    if icons::icon_button(ui, Icon::Play, tip, steady).clicked() {
+                        self.request_service(ServiceOp::Start);
+                    }
+                }
+                let tip = if steady && running { "Restart the daemon" } else { why_disabled };
+                if icons::icon_button(ui, Icon::Restart, tip, steady && running).clicked() {
+                    self.request_service(ServiceOp::Restart);
+                }
+                if self.service_busy {
+                    ui.spinner();
+                }
+            });
+        });
     }
 
-    fn poll_status(&mut self) {
-        self.last_poll = Instant::now();
-        if self.poll_in_flight.swap(true, Ordering::SeqCst) {
-            return; // previous poll still running
+    fn details(&mut self, ui: &mut Ui) {
+        let Some(project) = self.selected.as_deref().and_then(|name| self.project(name)).cloned() else {
+            centered_message(ui, "Select a project", "Choose a project on the left to see its details.");
+            return;
+        };
+        let name = project.name.clone();
+        let busy = self.busy.contains(&name);
+        let running = project.status == "RUNNING";
+        let (state_color, state) = theme::project_state(&project.status, &project.health_status);
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&name).size(22.0).strong());
+            ui.add_space(4.0);
+            theme::pill(ui, state, state_color);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button(RichText::new("More").color(theme::TEXT), |ui| {
+                    if ui.button("Settings…").clicked() {
+                        self.open_project_settings(&name);
+                        ui.close_menu();
+                    }
+                    if ui.button(RichText::new("Remove project…").color(theme::RED)).clicked() {
+                        self.confirm_remove = Some(name.clone());
+                        ui.close_menu();
+                    }
+                });
+                if running {
+                    if theme::danger_button(ui, "Stop", !busy).clicked() {
+                        self.run(Verb::Stop, &name);
+                    }
+                    if theme::secondary_button(ui, "Restart", !busy).clicked() {
+                        self.run(Verb::Restart, &name);
+                    }
+                } else if theme::primary_button(ui, "Start", !busy).clicked() {
+                    self.run(Verb::Start, &name);
+                }
+                if busy {
+                    ui.spinner();
+                }
+            });
+        });
+        // An older daemon may still report `\\?\D:\...`; show the plain form.
+        let folder = pyn_core::simplify_path(std::path::Path::new(&project.cwd)).display().to_string();
+        let origin = if project.cwd.is_empty() { project.runtime.clone() } else { format!("{}  ·  {}", project.runtime, folder) };
+        ui.label(RichText::new(origin).size(12.5).color(theme::FAINT));
+        ui.add_space(12.0);
+
+        if let Some(alert) = &project.memory_alert {
+            banner(ui, theme::AMBER, alert);
+            ui.add_space(10.0);
         }
-        if self.action_tx.send(GuiAction::PollStatus).is_err() {
-            self.poll_in_flight.store(false, Ordering::SeqCst);
+
+        let history = self.memory.get(&name).cloned().unwrap_or_default();
+        ui.columns(3, |columns| {
+            stat_card(&mut columns[0], "PUBLIC ADDRESS", |ui| match project.port {
+                Some(port) => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("localhost:{}", port)).size(17.0).strong());
+                        if running && theme::small_button(ui, "Open").on_hover_text("Open in your browser").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(format!("http://localhost:{}", port)));
+                        }
+                    });
+                }
+                None => {
+                    ui.label(RichText::new("No public port").size(17.0).color(theme::MUTED));
+                }
+            });
+            stat_card(&mut columns[1], "MEMORY", |ui| {
+                let text = project.memory_mb.filter(|_| running).map(|mb| format!("{:.1} MB", mb)).unwrap_or_else(|| "—".into());
+                ui.label(RichText::new(text).size(17.0).strong());
+                sparkline(ui, &history, if project.memory_alert.is_some() { theme::AMBER } else { theme::ACCENT });
+            });
+            stat_card(&mut columns[2], "HEALTH", |ui| {
+                ui.label(RichText::new(&project.health_status).size(17.0).strong().color(if running { state_color } else { theme::MUTED }));
+                if let Some(latency) = project.health_latency_ms {
+                    ui.label(RichText::new(format!("{:.1} ms · {}", latency, project.health_endpoint)).size(12.0).color(theme::FAINT));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.columns(3, |columns| {
+            stat_card(&mut columns[0], "UPTIME", |ui| {
+                let text = project.uptime_secs.map(theme::format_uptime).unwrap_or_else(|| "—".into());
+                ui.label(RichText::new(text).size(17.0).strong());
+            });
+            stat_card(&mut columns[1], "INTERNAL PORT", |ui| {
+                let text = project.internal_port.map(|p| format!(":{}", p)).unwrap_or_else(|| "—".into());
+                ui.label(RichText::new(text).size(17.0).strong().monospace());
+            });
+            stat_card(&mut columns[2], if project.container_id.is_some() { "CONTAINER" } else { "PROCESS ID" }, |ui| {
+                let text = project.pid.map(|p| p.to_string()).or_else(|| project.container_id.clone()).unwrap_or_else(|| "—".into());
+                ui.label(RichText::new(text).size(17.0).strong().monospace());
+            });
+        });
+        ui.add_space(10.0);
+        self.output_card(ui, &name);
+    }
+
+    fn output_card(&mut self, ui: &mut Ui, name: &str) {
+        let mut refresh = false;
+        theme::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Output").strong());
+                ui.label(RichText::new("last 300 lines").size(12.0).color(theme::FAINT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    refresh = theme::small_button(ui, "Refresh").clicked();
+                });
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .id_source(("output", name.to_string()))
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .max_height(ui.available_height().max(120.0))
+                .show(ui, |ui| match self.log.as_ref().filter(|l| l.project == name).map(|l| &l.text) {
+                    Some(Ok(text)) if !text.trim().is_empty() => {
+                        ui.label(RichText::new(text).monospace().size(12.0).color(theme::MUTED));
+                    }
+                    Some(Ok(_)) => {
+                        ui.label(RichText::new("No output yet.").color(theme::FAINT));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).color(theme::RED));
+                    }
+                    None => {
+                        ui.spinner();
+                    }
+                });
+        });
+        if refresh {
+            self.log_requested = None;
         }
     }
-}
 
-fn paint_status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(radius * 2.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), radius, color);
+    fn empty_state(&mut self, ui: &mut Ui) {
+        match self.link {
+            DaemonLink::Connecting => {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() / 2.0 - 20.0);
+                    ui.spinner();
+                    ui.label(RichText::new("Connecting to the PYN daemon…").color(theme::MUTED));
+                });
+            }
+            DaemonLink::Offline => match self.service.state {
+                ServiceState::Stopped => {
+                    let start = centered_action(ui, "The PYN daemon is stopped", "Your apps start again when it starts.", Some("Start daemon"));
+                    if start && !self.service_busy {
+                        self.run_service(ServiceOp::Start);
+                    }
+                }
+                ServiceState::Starting | ServiceState::Running => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(ui.available_height() / 2.0 - 20.0);
+                        ui.spinner();
+                        ui.label(RichText::new("The PYN daemon is starting…").color(theme::MUTED));
+                    });
+                }
+                _ => {
+                    if centered_action(
+                        ui,
+                        "The PYN daemon is not running",
+                        "No PYN service is installed here. Run 'pyn daemon' in a terminal, or install PYN with its installer / systemd unit.",
+                        Some("Try again"),
+                    ) {
+                        self.poll_now();
+                    }
+                }
+            },
+            DaemonLink::AccessDenied => {
+                centered_message(
+                    ui,
+                    "PYN Manager needs Administrator rights",
+                    "The daemon's access token can only be read by Administrators. Close this window and open PYN Manager with 'Run as administrator'.",
+                );
+            }
+            DaemonLink::Online => {
+                if centered_action(ui, "No projects yet", "Add a project folder, a command or a Docker image, and PYN keeps it running.", Some("+  Add your first project")) {
+                    self.wizard = Some(AddWizard::new());
+                }
+            }
+        }
+    }
+
+    fn remove_dialog(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.confirm_remove.clone() else { return };
+        let message = Confirmation {
+            title: "Remove project".into(),
+            body: format!("'{}' will be stopped and removed from PYN.", name),
+            note: "Its PYN configuration is deleted. Your project files are not changed.".into(),
+            action: "Remove project",
+            danger: true,
+        };
+        match confirm_dialog(ctx, &message) {
+            Some(true) => {
+                self.busy.insert(name.clone());
+                self.worker.send(Action::Remove { project: name });
+                self.confirm_remove = None;
+            }
+            Some(false) => self.confirm_remove = None,
+            None => {}
+        }
+    }
+
+    fn add_dialog(&mut self, ctx: &egui::Context) {
+        let Some(wizard) = self.wizard.as_mut() else { return };
+        dim_background(ctx);
+        match wizard.show(ctx, &self.projects, self.config.reserved_ports()) {
+            WizardOutcome::None => {}
+            WizardOutcome::Cancel => self.wizard = None,
+            WizardOutcome::Submit { config, start } => self.worker.send(Action::Add { config, start }),
+        }
+    }
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.settings.as_mut() else { return };
+        dim_background(ctx);
+        match dialog.show(ctx, self.service, self.service_busy) {
+            SettingsOutcome::None => {}
+            SettingsOutcome::Close => self.settings = None,
+            SettingsOutcome::Save { settings, restart } => {
+                if restart {
+                    self.service_busy = true;
+                }
+                let stop_timeout = Duration::from_secs(self.config.shutdown_timeout) + STOP_GRACE;
+                self.worker.send(Action::SaveGlobal { settings, restart, stop_timeout });
+            }
+            SettingsOutcome::Service(op) => self.request_service(op),
+            SettingsOutcome::LoadDaemonLog => self.worker.send(Action::LoadDaemonLog),
+            SettingsOutcome::InstallCompletion => self.worker.send(Action::InstallCompletion),
+        }
+    }
+
+    fn project_settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.project_settings.as_mut() else { return };
+        dim_background(ctx);
+        match dialog.show(ctx, &self.projects, self.config.reserved_ports()) {
+            ProjectSettingsOutcome::None => {}
+            ProjectSettingsOutcome::Close => self.project_settings = None,
+            ProjectSettingsOutcome::Save { config, restart } => self.worker.send(Action::SaveProject { config, restart }),
+        }
+    }
+
+    /// Confirmation before starting, stopping or restarting the daemon.
+    fn daemon_confirm_dialog(&mut self, ctx: &egui::Context) {
+        let Some(op) = self.confirm_daemon else { return };
+        let Some(message) = daemon_confirmation(op) else {
+            self.confirm_daemon = None;
+            return;
+        };
+        match confirm_dialog(ctx, &message) {
+            Some(true) => {
+                self.run_service(op);
+                self.confirm_daemon = None;
+            }
+            Some(false) => self.confirm_daemon = None,
+            None => {}
+        }
+    }
+
+    fn toasts(&self, ctx: &egui::Context) {
+        if self.toasts.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::new("toasts"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+            .show(ctx, |ui| {
+                for toast in &self.toasts {
+                    let color = if toast.ok { theme::GREEN } else { theme::RED };
+                    egui::Frame::none()
+                        .fill(theme::SURFACE_RAISED)
+                        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.7)))
+                        .rounding(Rounding::same(theme::RADIUS))
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_max_width(380.0);
+                            ui.horizontal(|ui| {
+                                theme::dot(ui, color, 4.0);
+                                ui.label(RichText::new(&toast.text).size(13.0));
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+    }
 }
 
 impl eframe::App for PynGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Drain incoming background events (non-blocking)
-        while let Ok(event) = self.event_rx.try_recv() {
-            match event {
-                GuiEvent::StatusUpdate { connected, projects } => {
-                    self.daemon_connected = connected;
-                    self.projects = projects;
-                }
-                GuiEvent::AddSuccess => {
-                    self.show_add_modal = false;
-                    self.form_name.clear();
-                    self.form_error = None;
-                }
-                GuiEvent::AddError(err) => {
-                    self.form_error = Some(err);
-                }
-            }
+        self.handle_events();
+        if self.last_poll.elapsed() >= POLL_INTERVAL {
+            self.poll_now();
+        }
+        self.refresh_log_if_due();
+        self.toasts.retain(|t| t.shown_at.elapsed() < TOAST_LIFETIME);
+
+        if self.last_service_query.elapsed() >= SERVICE_POLL_INTERVAL {
+            self.last_service_query = Instant::now();
+            self.worker.query_service();
         }
 
-        // Auto-poll every 1.5s
-        if self.last_poll.elapsed() > Duration::from_millis(1500) {
-            self.poll_status();
-        }
-
-        // Apply dark theme aesthetics
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(13, 17, 23); // #0D1117 Obsidian
-        visuals.window_fill = Color32::from_rgb(22, 27, 34); // #161B22
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(22, 27, 34);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 38, 45);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 54, 61);
-        ctx.set_visuals(visuals);
-
-        // Header Panel
-        egui::TopBottomPanel::top("top_panel")
-            .frame(egui::Frame::none().fill(Color32::from_rgb(22, 27, 34)).inner_margin(12.0))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    // Custom logo icon with white background (replaces the previous red dot)
-                    ui.image((self.logo_texture.id(), Vec2::new(22.0, 20.0)));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("PYN").color(Color32::WHITE).size(18.0).strong());
-                    ui.label(RichText::new("— Process You Need").color(Color32::from_rgb(139, 148, 158)).size(14.0));
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(RichText::new("+ Add Project").color(Color32::WHITE).strong()).clicked() {
-                            self.show_add_modal = true;
-                        }
-
-                        ui.add_space(16.0);
-
-                        // Daemon Status Badge (clean vector dot, no tofu square)
-                        ui.horizontal(|ui| {
-                            let (dot_color, label_text, label_color) = if self.daemon_connected {
-                                (Color32::from_rgb(46, 160, 67), "Daemon Active", Color32::from_rgb(46, 160, 67))
-                            } else {
-                                (Color32::from_rgb(218, 54, 51), "Daemon Offline", Color32::from_rgb(218, 54, 51))
-                            };
-                            paint_status_dot(ui, dot_color, 4.0);
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(label_text).color(label_color).size(13.0));
-                        });
-                    });
-                });
-            });
-
-        // Main Table Area
+        self.header(ctx);
+        // Always shown: its footer holds the daemon controls, which matter most when the daemon is stopped.
+        self.project_list(ctx);
+        let show_details = self.link == DaemonLink::Online && !self.projects.is_empty();
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::from_rgb(13, 17, 23)).inner_margin(16.0))
+            .frame(egui::Frame::none().fill(theme::BG).inner_margin(egui::Margin::same(20.0)))
             .show(ctx, |ui| {
-                if self.projects.is_empty() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(80.0);
-                        ui.label(RichText::new("No projects configured").color(Color32::from_rgb(139, 148, 158)).size(16.0));
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Click '+ Add Project' or run 'pyn start' inside a project repository").color(Color32::from_rgb(110, 118, 129)).size(13.0));
-                    });
+                if show_details {
+                    self.details(ui);
                 } else {
-                    let action_tx = self.action_tx.clone();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        render_project_table(
-                            ui,
-                            &mut self.projects,
-                            &mut self.active_health_modal,
-                            &mut self.active_logs_modal,
-                            |endpoint, name| {
-                                let _ = action_tx.send(GuiAction::Trigger {
-                                    endpoint: endpoint.to_string(),
-                                    project: name.to_string(),
-                                });
-                            },
-                        );
-                    });
+                    self.empty_state(ui);
                 }
             });
 
-        // Health Modal
-        // Health Modal
-        if let Some(modal_proj) = self.active_health_modal.clone() {
-            egui::Window::new("Health Inspector")
-                .collapsible(false)
-                .resizable(false)
-                .frame(
-                    egui::Frame::window(&ctx.style())
-                        .fill(Color32::from_rgb(22, 27, 34))
-                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 61)))
-                        .rounding(8.0)
-                        .inner_margin(16.0),
-                )
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_width(380.0);
-
-                    // Header row: Project Name + Status Pill
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&modal_proj.name).size(16.0).strong().color(Color32::WHITE));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let is_ok = modal_proj.health_status.contains("200") || modal_proj.health_status.contains("OK");
-                            let (badge_bg, badge_fg, text) = if is_ok {
-                                (Color32::from_rgb(26, 79, 42), Color32::from_rgb(63, 185, 80), format!("● {}", modal_proj.health_status))
-                            } else {
-                                (Color32::from_rgb(73, 23, 23), Color32::from_rgb(248, 81, 73), format!("● {}", modal_proj.health_status))
-                            };
-                            egui::Frame::none()
-                                .fill(badge_bg)
-                                .rounding(4.0)
-                                .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(text).size(11.0).strong().color(badge_fg));
-                                });
-                        });
-                    });
-
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-
-                    // Metric key-value grid
-                    egui::Grid::new("health_details_grid")
-                        .spacing([12.0, 10.0])
-                        .min_col_width(110.0)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Probe URL").color(Color32::from_rgb(139, 148, 158)));
-                            let probe_url = format!("http://127.0.0.1:{}{}", modal_proj.internal_port.unwrap_or(0), modal_proj.health_endpoint);
-                            ui.label(RichText::new(probe_url).monospace().color(Color32::from_rgb(88, 166, 255)));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Latency").color(Color32::from_rgb(139, 148, 158)));
-                            if let Some(latency) = modal_proj.health_latency_ms {
-                                ui.label(RichText::new(format!("{:.1} ms", latency)).monospace().color(Color32::from_rgb(46, 160, 67)).strong());
-                            } else {
-                                ui.label(RichText::new("—").color(Color32::from_rgb(110, 118, 129)));
-                            }
-                            ui.end_row();
-
-                            ui.label(RichText::new("Public Port").color(Color32::from_rgb(139, 148, 158)));
-                            ui.label(RichText::new(format!(":{}", modal_proj.port.unwrap_or(0))).monospace().color(Color32::WHITE));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Internal Port").color(Color32::from_rgb(139, 148, 158)));
-                            ui.label(RichText::new(format!(":{}", modal_proj.internal_port.unwrap_or(0))).monospace().color(Color32::from_rgb(88, 166, 255)));
-                            ui.end_row();
-
-                            ui.label(RichText::new("Memory").color(Color32::from_rgb(139, 148, 158)));
-                            if let Some(mem) = modal_proj.memory_mb {
-                                ui.label(RichText::new(format!("{:.1} MB", mem)).monospace().color(Color32::WHITE));
-                            } else {
-                                ui.label(RichText::new("—").color(Color32::from_rgb(110, 118, 129)));
-                            }
-                            ui.end_row();
-
-                            if let Some(alert) = &modal_proj.memory_alert {
-                                ui.label(RichText::new("Memory Alert").color(Color32::from_rgb(139, 148, 158)));
-                                ui.label(RichText::new(alert).color(ALERT_AMBER));
-                                ui.end_row();
-                            }
-
-                            ui.label(RichText::new("Process ID").color(Color32::from_rgb(139, 148, 158)));
-                            let pid_str = modal_proj.pid.map(|p| p.to_string()).or(modal_proj.container_id).unwrap_or_else(|| "—".to_string());
-                            ui.label(RichText::new(pid_str).monospace().color(Color32::WHITE));
-                            ui.end_row();
-                        });
-
-                    ui.add_space(16.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(RichText::new("Close").color(Color32::from_rgb(201, 209, 217))).clicked() {
-                            self.active_health_modal = None;
-                        }
-                    });
-                });
-        }
-
-        // Logs Modal
-        if let Some((proj_name, content)) = self.active_logs_modal.as_ref() {
-            let mut close = false;
-            let mut refresh = false;
-            egui::Window::new(format!("Logs: {}", proj_name))
-                .collapsible(false)
-                .resizable(true)
-                .default_width(620.0)
-                .default_height(400.0)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.button("Refresh").clicked() {
-                            refresh = true;
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                        let mut text = content.as_str();
-                        ui.add(
-                            egui::TextEdit::multiline(&mut text)
-                                .font(egui::TextStyle::Monospace)
-                                .interactive(false)
-                                .desired_width(f32::INFINITY)
-                        );
-                    });
-                });
-            let refreshed = refresh.then(|| load_log_tail(proj_name));
-
-            if close {
-                self.active_logs_modal = None;
-            } else if let Some(new_c) = refreshed {
-                if let Some(modal) = self.active_logs_modal.as_mut() {
-                    modal.1 = new_c;
-                }
-            }
-        }
-
-        // Add Project Modal
-        if self.show_add_modal {
-            egui::Window::new("Add Project")
-                .collapsible(false)
-                .resizable(false)
-                .frame(
-                    egui::Frame::window(&ctx.style())
-                        .fill(Color32::from_rgb(22, 27, 34))
-                        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 54, 61)))
-                        .rounding(8.0)
-                        .inner_margin(18.0),
-                )
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_width(420.0);
-
-                    ui.label(RichText::new("Register New Project").size(16.0).strong().color(Color32::WHITE));
-                    ui.label(RichText::new("Add a process or container to PYN daemon").size(12.0).color(Color32::from_rgb(139, 148, 158)));
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-
-                    // Row 1: Project Name & Public Port
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Project Name").color(Color32::from_rgb(139, 148, 158)).size(12.0));
-                            ui.add(egui::TextEdit::singleline(&mut self.form_name).hint_text("e.g. backend-api").desired_width(260.0));
-                        });
-                        ui.add_space(8.0);
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Public Port").color(Color32::from_rgb(139, 148, 158)).size(12.0));
-                            ui.add(egui::TextEdit::singleline(&mut self.form_port).hint_text("3000").desired_width(120.0));
-                        });
-                    });
-
-                    ui.add_space(12.0);
-
-                    // Row 2: Runtime Segmented Selector
-                    ui.label(RichText::new("Runtime Environment").color(Color32::from_rgb(139, 148, 158)).size(12.0));
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(!self.form_is_docker, "Native Process").clicked() {
-                            self.form_is_docker = false;
-                        }
-                        if ui.selectable_label(self.form_is_docker, "Docker Container").clicked() {
-                            self.form_is_docker = true;
-                        }
-                    });
-
-                    ui.add_space(12.0);
-
-                    // Row 3: Command or Docker Image
-                    if self.form_is_docker {
-                        ui.label(RichText::new("Docker Image").color(Color32::from_rgb(139, 148, 158)).size(12.0));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.form_cmd)
-                                .font(egui::TextStyle::Monospace)
-                                .hint_text("e.g. nginx:alpine")
-                                .desired_width(f32::INFINITY),
-                        );
-                    } else {
-                        ui.label(RichText::new("Execution Command").color(Color32::from_rgb(139, 148, 158)).size(12.0));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.form_cmd)
-                                .font(egui::TextStyle::Monospace)
-                                .hint_text("e.g. node dist/index.js")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("Working Directory").color(Color32::from_rgb(139, 148, 158)).size(12.0));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.form_cwd)
-                                .font(egui::TextStyle::Monospace)
-                                .hint_text(".")
-                                .desired_width(f32::INFINITY),
-                        );
-                    }
-
-                    ui.add_space(12.0);
-
-                    // Row 4: Health Check Path
-                    ui.label(RichText::new("Health Check Endpoint").color(Color32::from_rgb(139, 148, 158)).size(12.0));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form_health)
-                            .font(egui::TextStyle::Monospace)
-                            .hint_text("/healthz")
-                            .desired_width(f32::INFINITY),
-                    );
-
-                    if let Some(err) = &self.form_error {
-                        ui.add_space(10.0);
-                        egui::Frame::none()
-                            .fill(Color32::from_rgb(73, 23, 23))
-                            .rounding(4.0)
-                            .inner_margin(egui::Margin::symmetric(10.0, 6.0))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(format!("Error: {}", err)).color(Color32::from_rgb(248, 81, 73)).size(12.0));
-                            });
-                    }
-
-                    ui.add_space(16.0);
-                    ui.separator();
-                    ui.add_space(12.0);
-
-                    // Action buttons
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let save_btn = egui::Button::new(
-                                RichText::new("Save & Start").strong().color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(46, 160, 67))
-                            .min_size(Vec2::new(100.0, 28.0));
-
-                            if ui.add(save_btn).clicked() {
-                                let name = self.form_name.trim().to_string();
-                                if !pyn_core::is_valid_project_name(&name) {
-                                    self.form_error = Some("Project name must be alphanumeric, underscores, or hyphens (1-100 chars, no path characters)".to_string());
-                                } else {
-                                    let port_num = self.form_port.parse::<u16>().unwrap_or(3000);
-                                    let cfg = ProjectConfig {
-                                        name,
-                                        cwd: self.form_cwd.clone(),
-                                        cmd: if self.form_is_docker { None } else { Some(self.form_cmd.clone()) },
-                                        port: Some(port_num),
-                                        runtime: if self.form_is_docker { Some("docker".to_string()) } else { None },
-                                        health_check: self.form_health.clone(),
-                                        health_check_type: pyn_core::HealthCheckType::Http,
-                                        startup_timeout: 45,
-                                        drain_timeout: 10,
-                                        image: if self.form_is_docker { Some(self.form_cmd.clone()) } else { None },
-                                        ..ProjectConfig::default()
-                                    };
-
-                                    let _ = self.action_tx.send(GuiAction::AddAndStart { config: Box::new(cfg) });
-                                }
-                            }
-
-                            if ui.button(RichText::new("Cancel").color(Color32::from_rgb(139, 148, 158))).clicked() {
-                                self.show_add_modal = false;
-                                self.form_error = None;
-                            }
-                        });
-                    });
-                });
-        }
-
+        self.add_dialog(ctx);
+        self.remove_dialog(ctx);
+        self.settings_dialog(ctx);
+        self.project_settings_dialog(ctx);
+        self.daemon_confirm_dialog(ctx);
+        self.toasts(ctx);
         ctx.request_repaint_after(IDLE_REPAINT);
     }
 }
 
-fn render_project_table<F>(
-    ui: &mut egui::Ui,
-    projects: &mut [ProjectStatusDto],
-    active_health_modal: &mut Option<ProjectStatusDto>,
-    active_logs_modal: &mut Option<(String, String)>,
-    mut action_caller: F,
-) where
-    F: FnMut(&str, &str),
-{
-    egui::Grid::new("project_table")
-        .striped(true)
-        .min_col_width(80.0)
-        .spacing([14.0, 10.0])
-        .show(ui, |ui| {
-            // Table Header
-            ui.label(RichText::new("PROJECT").strong().color(Color32::from_rgb(139, 148, 158)));
-            ui.label(RichText::new("TYPE").strong().color(Color32::from_rgb(139, 148, 158)));
-            ui.label(RichText::new("PUBLIC").strong().color(Color32::from_rgb(139, 148, 158)));
-            ui.label(RichText::new("INTERNAL").strong().color(Color32::from_rgb(139, 148, 158)));
-            ui.label(RichText::new("PID / CID").strong().color(Color32::from_rgb(139, 148, 158)));
-            ui.label(RichText::new("MEM").strong().color(Color32::from_rgb(139, 148, 158)));
-            ui.label(RichText::new("STATUS").strong().color(Color32::from_rgb(139, 148, 158)));
-            ui.label(RichText::new("HEALTH").strong().color(Color32::from_rgb(139, 148, 158)));
-            ui.label(RichText::new("ACTIONS").strong().color(Color32::from_rgb(139, 148, 158)));
-            ui.end_row();
+/// Text of a confirmation dialog.
+struct Confirmation {
+    title: String,
+    /// What will happen.
+    body: String,
+    /// Consequences or advice, shown smaller.
+    note: String,
+    /// Label of the confirm button.
+    action: &'static str,
+    /// Red confirm button for actions that stop things.
+    danger: bool,
+}
 
-            for proj in projects.iter() {
-                let is_running = proj.status == "RUNNING";
+/// Wording for start / stop / restart of the daemon: a short question, and a caution for what it affects.
+fn daemon_confirmation(op: ServiceOp) -> Option<Confirmation> {
+    let message = match op {
+        ServiceOp::Start => Confirmation {
+            title: "Start".into(),
+            body: "Do you want to start the daemon?".into(),
+            note: "Projects that were running before will start again.".into(),
+            action: "Start",
+            danger: false,
+        },
+        ServiceOp::Stop => Confirmation {
+            title: "Stop".into(),
+            body: "Do you want to stop the daemon?".into(),
+            note: "This will stop all running projects.".into(),
+            action: "Stop",
+            danger: true,
+        },
+        ServiceOp::Restart => Confirmation {
+            title: "Restart".into(),
+            body: "Do you want to restart the daemon?".into(),
+            note: "This will stop and start all running projects.".into(),
+            action: "Restart",
+            danger: true,
+        },
+        ServiceOp::SetAutoStart(_) => return None,
+    };
+    Some(message)
+}
 
-                // Project name
-                ui.label(RichText::new(&proj.name).strong().color(Color32::WHITE));
-
-                // Type badge
-                let type_color = if proj.runtime == "docker" {
-                    Color32::from_rgb(56, 139, 253)
-                } else {
-                    Color32::from_rgb(139, 148, 158)
-                };
-                ui.label(RichText::new(&proj.runtime).color(type_color));
-
-                // Public port
-                ui.label(RichText::new(format!(":{}", proj.port.unwrap_or(0))).monospace());
-
-                // Internal port
-                if let Some(port) = proj.internal_port {
-                    ui.label(RichText::new(format!(":{}", port)).monospace().color(Color32::from_rgb(88, 166, 255)));
-                } else {
-                    ui.label(RichText::new("—").color(Color32::from_rgb(72, 79, 88)));
-                }
-
-                // PID or Container ID
-                if let Some(pid) = proj.pid {
-                    ui.label(RichText::new(format!("{}", pid)).monospace());
-                } else if let Some(cid) = &proj.container_id {
-                    ui.label(RichText::new(cid).monospace());
-                } else {
-                    ui.label(RichText::new("—").color(Color32::from_rgb(72, 79, 88)));
-                }
-
-                // Memory (amber with the alert as tooltip when PYN flags it)
-                if let Some(mem) = proj.memory_mb {
-                    match &proj.memory_alert {
-                        Some(alert) => {
-                            ui.label(RichText::new(format!("{:.1} MB ⚠", mem)).monospace().color(ALERT_AMBER).strong())
-                                .on_hover_text(alert);
-                        }
-                        None => {
-                            ui.label(RichText::new(format!("{:.1} MB", mem)).monospace());
-                        }
-                    }
-                } else {
-                    ui.label(RichText::new("—").color(Color32::from_rgb(72, 79, 88)));
-                }
-
-                // Status
-                if is_running {
-                    ui.label(RichText::new("RUNNING").color(Color32::from_rgb(46, 160, 67)).strong());
-                } else {
-                    ui.label(RichText::new("STOPPED").color(Color32::from_rgb(139, 148, 158)));
-                }
-
-                // Health Badge (Clickable)
-                let health_btn = if is_running {
-                    ui.button(RichText::new(&proj.health_status).color(Color32::from_rgb(46, 160, 67)).underline())
-                } else {
-                    ui.button(RichText::new("Offline").color(Color32::from_rgb(139, 148, 158)))
-                };
-                if health_btn.clicked() {
-                    *active_health_modal = Some(proj.clone());
-                }
-
-                // Actions: Start (Disabled if running), Stop (Red, disabled if stopped), Restart (Blue, disabled if stopped)
-                ui.horizontal(|ui| {
-                    // Start Button (Green)
-                    let start_enabled = !is_running;
-                    let start_btn = egui::Button::new(RichText::new("▶ Start").color(if start_enabled { Color32::from_rgb(46, 160, 67) } else { Color32::from_rgb(72, 79, 88) }));
-                    if ui.add_enabled(start_enabled, start_btn).clicked() {
-                        action_caller("/start", &proj.name);
-                    }
-
-                    // Stop Button (Red)
-                    let stop_enabled = is_running;
-                    let stop_btn = egui::Button::new(RichText::new("■ Stop").color(if stop_enabled { Color32::from_rgb(218, 54, 51) } else { Color32::from_rgb(72, 79, 88) }));
-                    if ui.add_enabled(stop_enabled, stop_btn).clicked() {
-                        action_caller("/stop", &proj.name);
-                    }
-
-                    // Restart Button (Blue)
-                    let restart_enabled = is_running;
-                    let restart_btn = egui::Button::new(RichText::new("↻ Restart").color(if restart_enabled { Color32::from_rgb(88, 166, 255) } else { Color32::from_rgb(72, 79, 88) }));
-                    if ui.add_enabled(restart_enabled, restart_btn).clicked() {
-                        action_caller("/restart", &proj.name);
-                    }
-
-                    // Logs Button (Inspect stdout/stderr)
-                    let log_btn = egui::Button::new(RichText::new("Logs").color(Color32::from_rgb(201, 209, 217)));
-                    if ui.add(log_btn).clicked() {
-                        *active_logs_modal = Some((proj.name.clone(), load_log_tail(&proj.name)));
-                    }
-                });
-
-                ui.end_row();
+/// A confirmation dialog: title, explanation, Cancel and the confirm button. ✕ and Esc cancel.
+/// Returns `Some(true)` when confirmed, `Some(false)` when cancelled, `None` while still open.
+fn confirm_dialog(ctx: &egui::Context, message: &Confirmation) -> Option<bool> {
+    dim_background(ctx);
+    let mut choice = None;
+    egui::Window::new(&message.title)
+        .title_bar(false)
+        .frame(theme::dialog_frame(ctx))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(420.0);
+            if theme::dialog_header(ui, &message.title, false) {
+                choice = Some(false);
             }
+            ui.label(RichText::new(&message.body).size(14.0));
+            ui.add_space(4.0);
+            if message.danger {
+                // Painted dot rather than a warning glyph, which the built-in fonts may lack.
+                ui.horizontal(|ui| {
+                    theme::dot(ui, theme::AMBER, 4.0);
+                    ui.label(RichText::new("Caution:").size(12.5).strong().color(theme::AMBER));
+                    ui.label(RichText::new(&message.note).size(12.5).color(theme::AMBER));
+                });
+            } else {
+                ui.label(RichText::new(&message.note).size(12.5).color(theme::MUTED));
+            }
+            ui.add_space(14.0);
+            theme::button_row(ui, |ui| {
+                let confirm = if message.danger {
+                    theme::danger_button(ui, message.action, true)
+                } else {
+                    theme::primary_button(ui, message.action, true)
+                };
+                if confirm.clicked() {
+                    choice = Some(true);
+                }
+                if theme::secondary_button(ui, "Cancel", true).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+    choice
+}
+
+/// Colour, tooltip and pulse of the daemon dot, from what the IPC link and the service manager report.
+fn daemon_indicator(link: DaemonLink, service: ServiceState) -> (egui::Color32, &'static str, bool) {
+    match (link, service) {
+        (DaemonLink::Online, _) => (theme::GREEN, "Daemon running", true),
+        (DaemonLink::AccessDenied, _) => (theme::AMBER, "Daemon running, but Administrator rights are required", false),
+        (_, ServiceState::Starting) => (theme::AMBER, "Daemon starting…", false),
+        (_, ServiceState::Stopping) => (theme::AMBER, "Daemon stopping…", false),
+        // The service runs but doesn't answer yet: it is still loading its projects.
+        (_, ServiceState::Running) => (theme::AMBER, "Daemon starting…", false),
+        (DaemonLink::Connecting, _) => (theme::MUTED, "Connecting…", false),
+        (_, ServiceState::NotInstalled) => (theme::RED, "Daemon stopped (no PYN service installed)", false),
+        _ => (theme::RED, "Daemon stopped", false),
+    }
+}
+
+/// One project in the list: status dot, name, public port, and a second line with type and memory.
+fn project_row(ui: &mut Ui, project: &ProjectStatusDto, selected: bool, busy: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if selected || response.hovered() {
+            let fill = if selected { theme::SURFACE_RAISED } else { theme::SURFACE_RAISED.gamma_multiply(0.55) };
+            painter.rect_filled(rect, Rounding::same(6.0), fill);
+        }
+        if selected {
+            painter.rect_filled(Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height())), Rounding::same(2.0), theme::ACCENT);
+        }
+        let (color, state) = theme::project_state(&project.status, &project.health_status);
+        let top = rect.top() + 19.0;
+        let bottom = rect.top() + 38.0;
+        painter.circle_filled(pos2(rect.left() + 16.0, top), 4.5, color);
+        painter.text(pos2(rect.left() + 28.0, top), Align2::LEFT_CENTER, truncate(&project.name, 24), FontId::proportional(14.5), theme::TEXT);
+        if let Some(port) = project.port {
+            painter.text(pos2(rect.right() - 12.0, top), Align2::RIGHT_CENTER, format!(":{}", port), FontId::monospace(12.5), theme::MUTED);
+        }
+        let detail = match project.memory_mb.filter(|_| project.status == "RUNNING") {
+            Some(mb) => format!("{}  ·  {:.0} MB", project.runtime, mb),
+            None => format!("{}  ·  {}", project.runtime, state.to_lowercase()),
+        };
+        painter.text(pos2(rect.left() + 28.0, bottom), Align2::LEFT_CENTER, detail, FontId::proportional(12.0), theme::FAINT);
+        if busy {
+            painter.text(pos2(rect.right() - 12.0, bottom), Align2::RIGHT_CENTER, "working…", FontId::proportional(11.5), theme::ACCENT);
+        } else if project.memory_alert.is_some() {
+            painter.circle_filled(pos2(rect.right() - 16.0, bottom), 3.5, theme::AMBER);
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn stat_card(ui: &mut Ui, title: &str, add_value: impl FnOnce(&mut Ui)) {
+    theme::card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_min_height(62.0);
+        ui.label(RichText::new(title).size(11.0).color(theme::FAINT).strong());
+        ui.add_space(2.0);
+        add_value(ui);
+    });
+}
+
+/// Memory over the last few minutes as a small line.
+fn sparkline(ui: &mut Ui, values: &VecDeque<f32>, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    if values.len() < 2 {
+        return;
+    }
+    let (min, max) = values.iter().fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    let (low, span) = sparkline_range(min, max);
+    let step = rect.width() / (MEMORY_HISTORY - 1) as f32;
+    let start = rect.right() - step * (values.len() - 1) as f32;
+    let points: Vec<egui::Pos2> = values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| pos2(start + step * i as f32, rect.bottom() - (v - low) / span * rect.height()))
+        .collect();
+    // Light area under the line: one thin quad per segment, so the shape never has to be convex.
+    let fill = color.gamma_multiply(0.12);
+    for pair in points.windows(2) {
+        let quad = vec![pair[0], pair[1], pos2(pair[1].x, rect.bottom()), pos2(pair[0].x, rect.bottom())];
+        ui.painter().add(egui::Shape::convex_polygon(quad, fill, Stroke::NONE));
+    }
+    ui.painter().add(egui::Shape::line(points, Stroke::new(1.5_f32, color)));
+}
+
+/// Vertical range of the memory graph: at least max(5 MB, 10 % of the value), centred on the data, so a few MB
+/// of normal noise stay a nearly flat line instead of filling the whole height.
+fn sparkline_range(min: f32, max: f32) -> (f32, f32) {
+    let span = (max - min).max(5.0).max(max * 0.10);
+    let low = (min + max) / 2.0 - span / 2.0;
+    (low, span)
+}
+
+fn banner(ui: &mut Ui, color: egui::Color32, text: &str) {
+    egui::Frame::none()
+        .fill(color.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.5)))
+        .rounding(Rounding::same(theme::RADIUS))
+        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::dot(ui, color, 4.0);
+                ui.label(RichText::new(text).color(color));
+            });
         });
 }
 
-/// Last lines of a project's log (never the whole file, which can be large).
-fn load_log_tail(project: &str) -> String {
-    const LINES: usize = 2000;
-    const MAX_BYTES: u64 = 4 * 1024 * 1024;
-    match pyn_core::tail_lines(&pyn_core::get_project_log_path(project), LINES, MAX_BYTES) {
-        Ok(text) if !text.is_empty() => text,
-        Ok(_) => "No logs recorded yet.".to_string(),
-        Err(_) => "No logs recorded yet.".to_string(),
+fn centered_message(ui: &mut Ui, title: &str, hint: &str) {
+    centered_action(ui, title, hint, None);
+}
+
+/// A centred title, explanation and optional button; returns whether the button was clicked.
+fn centered_action(ui: &mut Ui, title: &str, hint: &str, button: Option<&str>) -> bool {
+    let mut clicked = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() / 2.0 - 70.0).max(20.0));
+        ui.label(RichText::new(title).size(18.0).strong());
+        ui.add_space(6.0);
+        ui.set_max_width(460.0);
+        ui.label(RichText::new(hint).color(theme::MUTED));
+        if let Some(text) = button {
+            ui.add_space(14.0);
+            clicked = theme::primary_button(ui, text, true).clicked();
+        }
+    });
+    clicked
+}
+
+/// Darkens and blocks the window behind a dialog.
+fn dim_background(ctx: &egui::Context) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("modal_backdrop"))
+        .order(egui::Order::PanelResizeLine)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            ui.allocate_rect(screen, Sense::click_and_drag());
+            ui.painter().rect_filled(screen, Rounding::ZERO, egui::Color32::from_black_alpha(150));
+        });
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max_chars - 1).collect::<String>())
+    }
+}
+
+/// The logo on a white tile, so it stays visible on the dark header.
+fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let image = image::load_from_memory(include_bytes!("../../../assets/logo.png"))
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let pixels: Vec<u8> = rgba
+                .pixels()
+                .flat_map(|p| {
+                    let a = p[3] as f32 / 255.0;
+                    let over_white = |c: u8| (c as f32 * a + 255.0 * (1.0 - a)) as u8;
+                    [over_white(p[0]), over_white(p[1]), over_white(p[2]), 255]
+                })
+                .collect();
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels)
+        })
+        .unwrap_or_else(|_| egui::ColorImage::example());
+    ctx.load_texture("pyn_logo", image, egui::TextureOptions::LINEAR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_dot_reflects_link_and_service() {
+        assert_eq!(daemon_indicator(DaemonLink::Online, ServiceState::Running), (theme::GREEN, "Daemon running", true));
+        assert_eq!(daemon_indicator(DaemonLink::Offline, ServiceState::Stopped).0, theme::RED);
+        assert_eq!(daemon_indicator(DaemonLink::Offline, ServiceState::Stopping).1, "Daemon stopping…");
+        assert_eq!(daemon_indicator(DaemonLink::Offline, ServiceState::Running).1, "Daemon starting…", "service up, IPC not yet");
+        assert_eq!(daemon_indicator(DaemonLink::AccessDenied, ServiceState::Running).0, theme::AMBER);
+        assert!(!daemon_indicator(DaemonLink::Offline, ServiceState::Stopped).2, "only a running daemon pulses");
+    }
+
+    #[test]
+    fn daemon_messages_are_short_questions_with_a_caution() {
+        let restart = daemon_confirmation(ServiceOp::Restart).unwrap();
+        assert_eq!((restart.title.as_str(), restart.body.as_str()), ("Restart", "Do you want to restart the daemon?"));
+        assert_eq!(restart.note, "This will stop and start all running projects.");
+        let stop = daemon_confirmation(ServiceOp::Stop).unwrap();
+        assert_eq!((stop.title.as_str(), stop.body.as_str()), ("Stop", "Do you want to stop the daemon?"));
+        assert_eq!(stop.note, "This will stop all running projects.");
+        assert!(stop.danger && restart.danger, "stop and restart show the caution");
+        assert!(!daemon_confirmation(ServiceOp::Start).unwrap().danger, "starting is not destructive");
+        assert!(daemon_confirmation(ServiceOp::SetAutoStart(true)).is_none());
+    }
+
+    #[test]
+    fn memory_graph_keeps_small_noise_flat() {
+        let (low, span) = sparkline_range(176.0, 176.4);
+        assert!(span >= 17.6, "at least 10 % of 176 MB");
+        assert!(low < 176.0 && low + span > 176.4, "data sits inside the range");
+        let (_, wide) = sparkline_range(100.0, 400.0);
+        assert_eq!(wide, 300.0, "real growth uses the real range");
+    }
+
+    #[test]
+    fn long_names_are_shortened_for_the_list() {
+        assert_eq!(truncate("sms", 24), "sms");
+        assert_eq!(truncate("a-very-long-project-name-that-overflows", 10).chars().count(), 10);
     }
 }

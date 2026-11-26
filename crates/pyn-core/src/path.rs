@@ -167,3 +167,57 @@ pub fn get_service_error_log_path() -> PathBuf {
 pub fn get_project_log_path(name: &str) -> PathBuf {
     get_default_log_dir().join(format!("{}.log", name))
 }
+
+/// Removes the `\\?\` prefix that `fs::canonicalize` adds on Windows, when that doesn't change what the path
+/// points to. Such paths are unreadable for people, and `cmd.exe` rejects them as a working directory
+/// (it silently falls back to `C:\Windows`). Other platforms: unchanged.
+pub fn simplify_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        return PathBuf::from(simplify_verbatim(text));
+    }
+    path.to_path_buf()
+}
+
+/// `\\?\C:\x` → `C:\x` and `\\?\UNC\srv\share\x` → `\\srv\share\x`. Left alone when the long form is required
+/// (260+ characters) or when dropping the prefix would change the meaning (`/`, `.` or `..` components, which a
+/// verbatim path takes literally).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn simplify_verbatim(path: &str) -> String {
+    const MAX_PATH: usize = 260;
+    let plain = |rest: &str| !rest.contains('/') && rest.split('\\').all(|c| c != "." && c != "..");
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        let simple = format!(r"\\{}", rest);
+        if simple.len() < MAX_PATH && plain(rest) {
+            return simple;
+        }
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
+        if drive && rest.len() < MAX_PATH && plain(rest) {
+            return rest.to_string();
+        }
+    }
+    path.to_string()
+}
+
+#[cfg(test)]
+mod simplify_tests {
+    use super::simplify_verbatim;
+
+    #[test]
+    fn verbatim_prefix_is_removed_when_safe() {
+        assert_eq!(simplify_verbatim(r"\\?\D:\index"), r"D:\index");
+        assert_eq!(simplify_verbatim(r"\\?\C:\"), r"C:\");
+        assert_eq!(simplify_verbatim(r"\\?\UNC\server\share\app"), r"\\server\share\app");
+    }
+
+    #[test]
+    fn paths_that_need_the_prefix_are_kept() {
+        assert_eq!(simplify_verbatim(r"D:\index"), r"D:\index", "already simple");
+        assert_eq!(simplify_verbatim(r"\\?\Volume{1234}\x"), r"\\?\Volume{1234}\x", "not a drive path");
+        assert_eq!(simplify_verbatim(r"\\?\C:\a\..\b"), r"\\?\C:\a\..\b", ".. is literal in a verbatim path");
+        let long = format!(r"\\?\C:\{}", "x".repeat(300));
+        assert_eq!(simplify_verbatim(&long), long, "260+ characters need the long form");
+    }
+}

@@ -434,8 +434,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let pub_port = port.unwrap_or_else(|| find_free_public_port(3000));
                 let c_port = container_port.or(inspected_port).unwrap_or(pub_port);
                 let working_dir = cwd.unwrap_or_else(|| ".".to_string());
-                let abs_cwd = fs::canonicalize(&working_dir)
-                    .unwrap_or_else(|_| PathBuf::from(&working_dir))
+                let abs_cwd = pyn_core::simplify_path(&fs::canonicalize(&working_dir).unwrap_or_else(|_| PathBuf::from(&working_dir)))
                     .to_string_lossy()
                     .to_string();
 
@@ -552,8 +551,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let working_dir = cwd.unwrap_or_else(|| target_str.to_string());
             let dir_path = PathBuf::from(&working_dir);
-            let abs_cwd = fs::canonicalize(&dir_path)
-                .unwrap_or_else(|_| dir_path.clone())
+            let abs_cwd = pyn_core::simplify_path(&fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone()))
                 .to_string_lossy()
                 .to_string();
 
@@ -1163,62 +1161,12 @@ fn save_and_register_project(
     ipc_port: u16,
     token: Option<&str>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if !pyn_core::is_valid_project_name(&proj_cfg.name) {
-        return Err(format!(
-            "Invalid project name '{}': must be alphanumeric, underscores, or hyphens (1-100 chars, no path characters)",
-            proj_cfg.name
-        ).into());
-    }
-    let projects_dir = get_pyn_projects_dir();
-    fs::create_dir_all(&projects_dir)?;
-    let save_path = projects_dir.join(format!("{}.yaml", proj_cfg.name));
-    let yaml_content = serde_yaml::to_string(proj_cfg)?;
-    let reg = RegistryManager::new(None);
-    // Remembered so a project the daemon rejects leaves no trace (it would come back at the next daemon start).
-    let previous = PreviousRegistration {
-        yaml: fs::read_to_string(&save_path).ok(),
-        registered_path: reg.list().get(&proj_cfg.name).cloned(),
-    };
-    fs::write(&save_path, yaml_content)?;
-    reg.register(&proj_cfg.name, &save_path)?;
-
-    let body = serde_json::to_value(proj_cfg)?;
-    if let Err(e) = ipc_call(host, ipc_port, "POST", "/add_project", token, Some(&body), 10) {
-        eprintln!("{} Failed to add project '{}': {}", "[pyn] ERROR:".red().bold(), proj_cfg.name, e);
-        if pyn_ipc::is_daemon_rejection(&e) {
-            previous.restore(&reg, &proj_cfg.name, &save_path);
-        } else {
-            // Daemon unreachable: keep the saved project, the daemon loads it when it starts.
-            eprintln!("{} The project was saved and will be loaded when the daemon starts.", "[pyn]".cyan().bold());
-        }
-        std::process::exit(1);
-    }
-    Ok(save_path)
-}
-
-/// A project's stored config and registry entry before `pyn add` changed them.
-struct PreviousRegistration {
-    yaml: Option<String>,
-    registered_path: Option<PathBuf>,
-}
-
-impl PreviousRegistration {
-    /// Puts the project file and registry entry back as they were. Failures are reported, not fatal:
-    /// the daemon already rejected the project, and the caller exits with an error anyway.
-    fn restore(&self, reg: &RegistryManager, name: &str, save_path: &Path) {
-        let file_result = match &self.yaml {
-            Some(yaml) => fs::write(save_path, yaml),
-            None => fs::remove_file(save_path),
-        };
-        if let Err(e) = file_result {
-            eprintln!("{} Could not roll back {:?}: {}", "[pyn] WARNING:".yellow().bold(), save_path, e);
-        }
-        let registry_result = match &self.registered_path {
-            Some(path) => reg.register(name, path),
-            None => reg.unregister(name).map(|_| ()),
-        };
-        if let Err(e) = registry_result {
-            eprintln!("{} Could not roll back the registration of '{}': {}", "[pyn] WARNING:".yellow().bold(), name, e);
+    match pyn_ipc::register_project(proj_cfg, host, ipc_port, token) {
+        Ok(save_path) => Ok(save_path),
+        Err(pyn_ipc::RegisterError::Invalid(e)) => Err(e.into()),
+        Err(e) => {
+            eprintln!("{} Failed to add project '{}': {}", "[pyn] ERROR:".red().bold(), proj_cfg.name, e);
+            std::process::exit(1);
         }
     }
 }

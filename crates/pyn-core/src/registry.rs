@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tracing::{debug, warn};
 
-use crate::path::get_pyn_data_dir;
+use crate::path::{get_pyn_data_dir, simplify_path};
 
 pub struct RegistryManager {
     registry_file: PathBuf,
@@ -28,7 +28,12 @@ impl RegistryManager {
             return HashMap::new();
         }
         match fs::read_to_string(&self.registry_file) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
+            // Entries written by older versions may carry the `\\?\` prefix: hand out the plain form.
+            Ok(content) => serde_json::from_str::<HashMap<String, PathBuf>>(&content)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, path)| (name, simplify_path(&path)))
+                .collect(),
             Err(e) => {
                 warn!("Failed to read registry file {:?}: {}", self.registry_file, e);
                 HashMap::new()
@@ -47,7 +52,7 @@ impl RegistryManager {
     pub fn register(&self, name: &str, path: &Path) -> std::io::Result<()> {
         let _guard = self.lock.lock().unwrap();
         let mut map = self.read_unlocked();
-        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical = simplify_path(&fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
         map.insert(name.to_string(), canonical);
         self.write_unlocked(&map)?;
         debug!("Registered project '{}' at {:?}", name, path);

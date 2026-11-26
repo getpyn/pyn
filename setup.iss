@@ -38,7 +38,9 @@ ChangesEnvironment=yes
 ; pyn.exe is a 64-bit binary: refuse to install on 32-bit Windows instead of installing something that can't start.
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-UninstallDisplayIcon={app}\data\logo.ico
+; Icons come from the logo embedded in the executables (build.rs). Never point an icon at {app}\data: that
+; folder is Administrators-only, so Explorer, Start and Settings (running as the user) would show a blank icon.
+UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName=PYN - Process You Need
 UninstallFilesDir={app}\data
 
@@ -55,8 +57,9 @@ Name: "desktopicon"; Description: "Create a desktop shortcut for PYN Manager"; G
 Source: "target\release\pyn.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Desktop GUI Executable (only installed for Full or GUI)
 Source: "target\release\pyn-gui.exe"; DestDir: "{app}"; Flags: ignoreversion; Components: full gui
-; Application icon
-Source: "assets\logo.ico"; DestDir: "{app}\data"; Flags: ignoreversion
+; Upgrades from older versions left the icon in the Administrators-only data folder; it is no longer used.
+[InstallDelete]
+Type: files; Name: "{app}\data\logo.ico"
 
 [Dirs]
 Name: "{app}\logs"; Flags: uninsneveruninstall
@@ -64,8 +67,8 @@ Name: "{app}\data"; Flags: uninsneveruninstall
 
 [Icons]
 ; Start Menu & Windows Search shortcut: Typing "pyn" matches and opens the GUI directly
-Name: "{autoprograms}\PYN"; Filename: "{app}\{#MyGuiExeName}"; IconFilename: "{app}\data\logo.ico"; Components: full gui
-Name: "{autodesktop}\PYN"; Filename: "{app}\{#MyGuiExeName}"; IconFilename: "{app}\data\logo.ico"; Components: full gui; Tasks: desktopicon
+Name: "{autoprograms}\PYN"; Filename: "{app}\{#MyGuiExeName}"; Components: full gui
+Name: "{autodesktop}\PYN"; Filename: "{app}\{#MyGuiExeName}"; Components: full gui; Tasks: desktopicon
 
 [Run]
 ; The service was already stopped in PrepareToInstall (before pyn.exe was replaced).
@@ -87,7 +90,8 @@ Filename: "{sys}\sc.exe"; Parameters: "start pyn"; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Parameters: "completion --install"; Flags: runhidden waituntilterminated; Components: full cli
 
 ; 4. Launch the desktop GUI on wizard completion (for Full or GUI)
-Filename: "{app}\{#MyGuiExeName}"; Description: "Launch PYN Manager"; Flags: nowait postinstall skipifsilent; Components: full gui
+; shellexec: pyn-gui.exe's manifest requires Administrator, which only the Windows shell can grant (UAC).
+Filename: "{app}\{#MyGuiExeName}"; Description: "Launch PYN Manager"; Flags: nowait postinstall skipifsilent shellexec; Components: full gui
 
 [UninstallRun]
 ; Stop and remove the Windows Service before files get deleted
@@ -123,19 +127,38 @@ begin
     '"' + Dir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX') = 0;
 end;
 
+{ Windows can't replace a file a program is running from. Closes every PYN Manager (pyn-gui; closing one is
+  harmless, and the path of an elevated GUI may be unreadable) and any pyn CLI (e.g. `pyn logs -f`) started from
+  the install folder - a developer's pyn.exe elsewhere is left alone. The GUI is asked to close first; whatever
+  still runs after 5 seconds is ended. The script uses only single quotes, so it fits in one double-quoted argument. }
+procedure CloseRunningPyn(const Dir: string);
+var
+  Script: string;
+begin
+  Script :=
+    '$d = ''' + AddBackslash(Dir) + '''; ' +
+    'Get-Process -Name pyn-gui, pyn -ErrorAction SilentlyContinue | ' +
+    'Where-Object { $_.ProcessName -eq ''pyn-gui'' -or ($_.Path -and $_.Path.StartsWith($d, [StringComparison]::OrdinalIgnoreCase)) } | ' +
+    'ForEach-Object { if ($_.ProcessName -eq ''pyn-gui'') { [void]$_.CloseMainWindow() }; ' +
+    'if (-not $_.WaitForExit(5000)) { Stop-Process -Id $_.Id -Force } }';
+  RunHidden(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"');
+end;
+
 { Runs before any file is copied. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   AppDir: string;
 begin
   Result := '';
+  AppDir := ExpandConstant('{app}');
 
   { An upgrade replaces pyn.exe, which the running service holds open. net stop waits while the service drains
     its apps (they come back when it starts again); on a first install there is no service and it just fails. }
   RunHidden(ExpandConstant('{sys}\net.exe'), 'stop ' + ServiceName);
+  CloseRunningPyn(AppDir);
 
   { Lock the folder before the files land in it, so they are never writable by other users, not even briefly. }
-  AppDir := ExpandConstant('{app}');
   if not ForceDirectories(AppDir) then
   begin
     Result := 'Could not create ' + AppDir + '.';

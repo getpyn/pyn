@@ -40,7 +40,7 @@ pub enum PullPolicy {
     Never,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProjectConfig {
     #[serde(default)]
     pub name: String,
@@ -271,6 +271,7 @@ impl PynConfig {
         for name in names {
             let mut p_cfg = self.projects.remove(&name).expect("key from the map");
             p_cfg.name = name.clone();
+            p_cfg.cwd = crate::path::simplify_path(Path::new(&p_cfg.cwd)).to_string_lossy().to_string();
             if p_cfg.log_file.is_none() {
                 p_cfg.log_file = Some(self.log_dir.join(format!("{}.log", name)));
             }
@@ -349,6 +350,12 @@ impl ProjectConfig {
         if !is_docker && self.cmd.as_deref().is_none_or(|c| c.trim().is_empty()) {
             return Err("'cmd' is required".to_string());
         }
+        #[cfg(windows)]
+        if !is_docker {
+            if let Some(problem) = windows_folder_problem(&self.cwd) {
+                return Err(problem);
+            }
+        }
         if let Some(mb) = self.max_memory_mb {
             if mb.is_nan() || mb <= 0.0 {
                 return Err("'max_memory_mb' must be greater than 0 (or omitted to disable)".to_string());
@@ -400,6 +407,8 @@ impl ProjectConfig {
         if self.cwd.is_empty() {
             self.cwd = file.parent().unwrap_or(Path::new(".")).to_string_lossy().to_string();
         }
+        // Files written by older versions may carry the `\\?\` prefix.
+        self.cwd = crate::path::simplify_path(Path::new(&self.cwd)).to_string_lossy().to_string();
         if self.proxy && self.port.is_none() {
             self.port = Some(find_free_public_port(3000));
         }
@@ -509,7 +518,7 @@ impl ProjectConfig {
 
 /// Auto-detects runtime, framework, and command in a given folder with zero prior configuration.
 pub fn auto_detect_project_in_dir(dir: &Path) -> Result<ProjectConfig, ConfigError> {
-    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canonical = crate::path::simplify_path(&fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
     let folder_name = canonical
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
@@ -640,6 +649,34 @@ fn quote_program(path: &str) -> String {
         format!("\"{}\"", path)
     } else {
         format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// Why a folder can't be a project's working folder on Windows, if it can't: WSL folders and network shares
+/// (`\\wsl.localhost\...`, `\\server\share\...`). The PYN service runs as SYSTEM, which can't reach the user's
+/// WSL distributions or network sessions, and `cmd.exe` refuses a `\\...` path as its working directory.
+/// The check is plain text, so it is testable on any OS; it is applied on Windows only.
+pub fn windows_folder_problem(cwd: &str) -> Option<String> {
+    let lower = cwd.trim().to_ascii_lowercase();
+    let unc = if let Some(rest) = lower.strip_prefix(r"\\?\unc\") {
+        rest.to_string()
+    } else if lower.starts_with(r"\\?\") || lower.starts_with(r"\\.\") {
+        return None; // a local drive in long form, or a device path
+    } else {
+        lower.strip_prefix(r"\\")?.to_string()
+    };
+    if unc.starts_with("wsl.localhost\\") || unc.starts_with("wsl$\\") {
+        Some(
+            "the folder is inside WSL, where the PYN Windows service can't run programs. \
+             Run PYN inside WSL (the Linux build) for this project, or move it to a Windows drive"
+                .to_string(),
+        )
+    } else {
+        Some(
+            "the folder is on a network share (\\\\server\\...), where the PYN Windows service can't run programs. \
+             Use a folder on a local drive"
+                .to_string(),
+        )
     }
 }
 
@@ -795,6 +832,17 @@ max_memory_mb: 1024.0
         assert!(cfg.image.is_none());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn wsl_and_network_folders_are_explained() {
+        assert!(windows_folder_problem(r"\\wsl.localhost\Ubuntu\home\asus\app").unwrap().contains("WSL"));
+        assert!(windows_folder_problem(r"\\wsl$\Ubuntu\home\app").unwrap().contains("WSL"));
+        assert!(windows_folder_problem(r"\\fileserver\share\app").unwrap().contains("network share"));
+        assert!(windows_folder_problem(r"\\?\UNC\fileserver\share\app").unwrap().contains("network share"));
+        assert_eq!(windows_folder_problem(r"D:\projects\app"), None);
+        assert_eq!(windows_folder_problem(r"\\?\D:\projects\app"), None, "long form of a local drive");
+        assert_eq!(windows_folder_problem("/home/asus/app"), None);
     }
 
     #[test]

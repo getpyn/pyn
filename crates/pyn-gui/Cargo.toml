@@ -5,9 +5,16 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+# The GUI lives in the library; the binary only opens the window. Unit tests therefore run in the library's
+# test harness: the binary carries the Windows "requires Administrator" manifest, so its harness couldn't start
+# without elevation.
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "pyn-gui"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 pyn-core.workspace = true
@@ -18,5 +25,14 @@ egui.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 tracing.workspace = true
 image = { version = "0.24", default-features = false, features = ["png"] }
+rfd = "0.14"
+
+[build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+# Start/stop/query the `pyn` Windows service from the GUI (same crate the daemon uses to run as a service).
+windows-service = "0.7"

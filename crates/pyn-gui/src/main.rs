@@ -1,8 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod app;
-
-use app::PynGuiApp;
+use pyn_gui::PynGuiApp;
 use eframe::egui;
 
 fn load_icon() -> egui::IconData {
@@ -35,8 +33,8 @@ fn main() -> Result<(), eframe::Error> {
         viewport: egui::ViewportBuilder::default()
             .with_title("PYN — Process You Need")
             .with_icon(icon)
-            .with_inner_size([840.0, 500.0])
-            .with_min_inner_size([720.0, 420.0]),
+            .with_inner_size([1100.0, 700.0])
+            .with_min_inner_size([920.0, 580.0]),
         ..Default::default()
     };
 
