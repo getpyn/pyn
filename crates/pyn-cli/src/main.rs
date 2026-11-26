@@ -861,52 +861,109 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Profile line that loads PYN's completion: from `pyn` on PATH, else from the installed binary.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_completion_hook(pyn_exe: &str) -> String {
+    let quoted = pyn_exe.replace('\'', "''");
+    format!(
+        "\nif (Get-Command pyn -ErrorAction SilentlyContinue) {{ pyn completion powershell | Out-String | Invoke-Expression }} elseif (Test-Path '{0}') {{ & '{0}' completion powershell | Out-String | Invoke-Expression }}\n",
+        quoted
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn profile_has_completion_hook(profile: &str) -> bool {
+    profile.contains("pyn completion")
+}
+
+/// The current user's profile file of each installed PowerShell, as the shell itself reports it
+/// (`$PROFILE`): this follows a Documents folder moved by OneDrive, which `%USERPROFILE%\Documents` does not.
+#[cfg(windows)]
+fn powershell_profile_paths() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        let output = StdCommand::new(shell)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PROFILE.CurrentUserCurrentHost"])
+            .output();
+        // A shell that isn't installed (pwsh is optional) simply contributes no path.
+        let Ok(output) = output else { continue };
+        let reported = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() && !reported.is_empty() {
+            let path = PathBuf::from(reported);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    if paths.is_empty() {
+        let docs = PathBuf::from(env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Default".to_string())).join("Documents");
+        paths.push(docs.join("WindowsPowerShell").join("Microsoft.PowerShell_profile.ps1"));
+        paths.push(docs.join("PowerShell").join("Microsoft.PowerShell_profile.ps1"));
+    }
+    paths
+}
+
+/// The effective Windows PowerShell 5.1 execution policy when it stops profile scripts from loading.
+#[cfg(windows)]
+fn windows_powershell_blocking_policy() -> Option<String> {
+    let output = StdCommand::new("powershell.exe")
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Get-ExecutionPolicy"])
+        .output()
+        .ok()?;
+    let policy = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // AllSigned also blocks: the profile and the generated completion script are unsigned.
+    matches!(policy.as_str(), "Restricted" | "AllSigned").then_some(policy)
+}
+
 fn install_completion(shell: ShellType) -> Result<(), Box<dyn std::error::Error>> {
     match shell {
         ShellType::Powershell => {
             #[cfg(windows)]
             {
-                let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Default".to_string());
-                let docs = PathBuf::from(user_profile).join("Documents");
-                let profile_targets = vec![
-                    docs.join("WindowsPowerShell").join("Microsoft.PowerShell_profile.ps1"),
-                    docs.join("PowerShell").join("Microsoft.PowerShell_profile.ps1"),
-                ];
-
                 let pyn_exe = pyn_core::get_pyn_root().join("pyn.exe");
-                let pyn_exe_str = pyn_exe.to_string_lossy();
-                let hook = format!(
-                    "\nif (Get-Command pyn -ErrorAction SilentlyContinue) {{ pyn completion powershell | Out-String | Invoke-Expression }} elseif (Test-Path '{}') {{ & '{}' completion powershell | Out-String | Invoke-Expression }}\n",
-                    pyn_exe_str, pyn_exe_str
-                );
+                let hook = powershell_completion_hook(&pyn_exe.to_string_lossy());
                 let mut installed_any = false;
 
-                for path in &profile_targets {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                for path in powershell_profile_paths() {
+                    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+                    if profile_has_completion_hook(&existing) {
+                        println!("{} Completion hook already present in {:?}", "●".green().bold(), path);
+                        installed_any = true;
+                        continue;
                     }
-                    let existing = std::fs::read_to_string(path).unwrap_or_default();
-                    if !existing.contains("pyn completion") {
-                        let mut new_content = existing;
-                        new_content.push_str(&hook);
-                        if std::fs::write(path, new_content).is_ok() {
+                    if let Some(parent) = path.parent() {
+                        if let Err(e) = std::fs::create_dir_all(parent) {
+                            eprintln!("{} Could not create {:?}: {}", "[pyn] WARNING:".yellow().bold(), parent, e);
+                            continue;
+                        }
+                    }
+                    let mut new_content = existing;
+                    new_content.push_str(&hook);
+                    match std::fs::write(&path, new_content) {
+                        Ok(()) => {
                             println!("{} Installed completion hook in {:?}", "✓".green().bold(), path);
                             installed_any = true;
                         }
-                    } else {
-                        println!("{} Completion hook already present in {:?}", "●".green().bold(), path);
-                        installed_any = true;
+                        Err(e) => eprintln!("{} Could not write {:?}: {}", "[pyn] WARNING:".yellow().bold(), path, e),
                     }
                 }
 
                 if installed_any {
-                    let _ = std::process::Command::new("powershell.exe")
-                        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force"])
-                        .output();
-
                     println!("\n{}", "To activate autocomplete in your current terminal session, run:".bold());
                     println!("  {}", "pyn completion powershell | Out-String | Invoke-Expression".cyan().bold());
                     println!("\n{}", "Any new PowerShell terminal you open will now load autocomplete automatically.".dimmed());
+                    // The execution policy is the user's (or their IT's) security setting: report, never change it.
+                    if let Some(policy) = windows_powershell_blocking_policy() {
+                        println!(
+                            "\n{} Windows PowerShell 5.1 does not load profile scripts under its current execution policy ({}).",
+                            "●".yellow().bold(),
+                            policy
+                        );
+                        println!(
+                            "  PowerShell 7 is not affected. To enable completion in 5.1 too, run: {}",
+                            "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned".cyan().bold()
+                        );
+                    }
                 }
             }
             #[cfg(not(windows))]
@@ -1600,6 +1657,22 @@ async fn ensure_daemon_running() -> Result<(String, u16, Option<String>), Box<dy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_hook_is_detected_and_quotes_the_path() {
+        let hook = powershell_completion_hook(r"C:\pyn's tools\pyn.exe");
+        assert!(hook.contains(r"Test-Path 'C:\pyn''s tools\pyn.exe'"), "single quotes doubled for PowerShell: {}", hook);
+        assert!(profile_has_completion_hook(&hook), "a profile with the hook is not changed again");
+        assert!(!profile_has_completion_hook("Set-Alias ll Get-ChildItem\n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_reports_a_profile_path() {
+        let paths = powershell_profile_paths();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|p| p.extension().is_some_and(|e| e == "ps1")), "{:?}", paths);
+    }
 
     #[test]
     fn test_mask_env_value_masks_sensitive_keys() {

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="logo.png" alt="PYN Logo" width="180" height="180" />
+<img src="assets/logo.png" alt="PYN Logo" width="180" height="180" />
 
 # PYN — Process You Need
 
@@ -174,6 +174,10 @@ used by two projects, be the IPC port, or lie inside the internal port range.
 ### Windows
 1. Download and run `pyn-setup.exe` (select **Full**, **GUI only**, or **CLI only**).
 2. The installer automatically registers PYN as a native background Windows Service (`pyn.exe service`).
+3. **Full** and **CLI** installs enable PowerShell tab completion for the installing account (`pyn completion --install`).
+   The execution policy is never changed: PowerShell 7 loads it out of the box; Windows PowerShell 5.1 needs
+   `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once if scripts are blocked. Other accounts run
+   `pyn completion --install` themselves.
 
 To manage the service manually from an elevated terminal (`sc.exe stop pyn` drains all active processes cleanly and preserves their running state for the next start):
 ```powershell
@@ -181,8 +185,11 @@ sc.exe start pyn     # Start daemon service
 sc.exe stop pyn      # Gracefully stop daemon service
 ```
 
-The data folder (`C:\pyn\data`) is readable by SYSTEM and Administrators only, because its token gives full
-control of the daemon: run `pyn` / `pyn-gui` from an elevated terminal.
+The installer restricts `C:\pyn` to SYSTEM and Administrators (other users can only read and run it), because
+`pyn.exe` and `config.yaml` decide what the SYSTEM service runs. The data folder (`C:\pyn\data`) is readable by
+SYSTEM and Administrators only, because its token gives full control of the daemon: run `pyn` / `pyn-gui` from an
+elevated terminal. Upgrading is just running a newer `pyn-setup.exe`: it stops the service, replaces the files,
+and starts it again (your apps come back automatically).
 
 ### Linux (Ubuntu / Debian / RHEL)
 ```bash
