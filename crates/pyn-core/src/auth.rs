@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use tracing::info;
 
-use crate::path::get_default_auth_token_path;
+use crate::path::{get_default_auth_token_path, secure_token_file};
 
 /// Reads the IPC token, creating it on first use.
 ///
@@ -11,7 +11,11 @@ use crate::path::get_default_auth_token_path;
 pub fn get_or_create_auth_token() -> std::io::Result<String> {
     let token_path = get_default_auth_token_path();
     match fs::read_to_string(&token_path) {
-        Ok(token) if !token.trim().is_empty() => return Ok(token.trim().to_string()),
+        Ok(token) if !token.trim().is_empty() => {
+            // A token created before the operators group existed becomes readable for it (owner only).
+            secure_token_file(&token_path);
+            return Ok(token.trim().to_string());
+        }
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -47,6 +51,7 @@ pub fn get_or_create_auth_token() -> std::io::Result<String> {
     }
     fs::rename(&tmp_path, &token_path)?;
 
+    secure_token_file(&token_path);
     info!("Generated new IPC auth token at {:?}", token_path);
     Ok(token)
 }

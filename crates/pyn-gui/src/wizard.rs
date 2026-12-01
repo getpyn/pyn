@@ -605,6 +605,7 @@ mod tests {
             health_status: "Offline".into(),
             health_latency_ms: None,
             memory_alert: None,
+            image: None,
         }
     }
 

@@ -343,11 +343,12 @@ impl PynGuiApp {
 
         ui.horizontal(|ui| {
             icons::status_dot(ui, color, pulse && focused).on_hover_text(status);
+            // Short text only: the footer shares its row with three icons. The full sentence is the dot's tooltip.
             let summary = if self.link == DaemonLink::Online {
                 let up = self.projects.iter().filter(|p| p.status == "RUNNING").count();
-                format!("{} projects · {} running", self.projects.len(), up)
+                project_summary(self.projects.len(), up)
             } else {
-                status.to_string()
+                footer_label(self.link, self.service.state).to_string()
             };
             ui.label(RichText::new(summary).size(12.0).color(theme::FAINT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -416,9 +417,13 @@ impl PynGuiApp {
                 }
             });
         });
-        // An older daemon may still report `\\?\D:\...`; show the plain form.
-        let folder = pyn_core::simplify_path(std::path::Path::new(&project.cwd)).display().to_string();
-        let origin = if project.cwd.is_empty() { project.runtime.clone() } else { format!("{}  ·  {}", project.runtime, folder) };
+        // Containers: the image says what runs (their working folder is meaningless). Others: the folder, in plain
+        // form even if an older daemon reports `\\?\D:\...`.
+        let origin = match (&project.image, project.cwd.is_empty()) {
+            (Some(image), _) => format!("{}  ·  {}", project.runtime, image),
+            (None, true) => project.runtime.clone(),
+            (None, false) => format!("{}  ·  {}", project.runtime, pyn_core::simplify_path(std::path::Path::new(&project.cwd)).display()),
+        };
         ui.label(RichText::new(origin).size(12.5).color(theme::FAINT));
         ui.add_space(12.0);
 
@@ -545,11 +550,18 @@ impl PynGuiApp {
                 }
             },
             DaemonLink::AccessDenied => {
-                centered_message(
-                    ui,
-                    "PYN Manager needs Administrator rights",
-                    "The daemon's access token can only be read by Administrators. Close this window and open PYN Manager with 'Run as administrator'.",
-                );
+                let hint = if cfg!(windows) {
+                    "If PYN was just installed, sign out of Windows and sign in again once. Otherwise an administrator can add your account to the \"PYN Operators\" group, or you can open PYN Manager as administrator."
+                } else {
+                    "Run PYN Manager with sudo, or ask an administrator to add your user to the 'pyn' group."
+                };
+                let button = cfg!(windows).then_some("Open as administrator");
+                if centered_action(ui, "Your account doesn't have access to PYN yet", hint, button) {
+                    match crate::service::relaunch_elevated() {
+                        Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                        Err(e) => self.toast(Err(e)),
+                    }
+                }
             }
             DaemonLink::Online => {
                 if centered_action(ui, "No projects yet", "Add a project folder, a command or a Docker image, and PYN keeps it running.", Some("+  Add your first project")) {
@@ -701,6 +713,22 @@ impl eframe::App for PynGuiApp {
     }
 }
 
+/// Short footer text while the daemon is not usable (the full explanation is the dot's tooltip).
+fn footer_label(link: DaemonLink, service: ServiceState) -> &'static str {
+    match (link, service) {
+        (DaemonLink::AccessDenied, _) => "No access",
+        (_, ServiceState::Starting) | (_, ServiceState::Running) => "Starting…",
+        (_, ServiceState::Stopping) => "Stopping…",
+        (DaemonLink::Connecting, _) => "Connecting…",
+        _ => "Daemon stopped",
+    }
+}
+
+/// "1 project · 1 running", "3 projects · 2 running".
+fn project_summary(total: usize, running: usize) -> String {
+    format!("{} {} · {} running", total, if total == 1 { "project" } else { "projects" }, running)
+}
+
 /// Text of a confirmation dialog.
 struct Confirmation {
     title: String,
@@ -793,7 +821,7 @@ fn confirm_dialog(ctx: &egui::Context, message: &Confirmation) -> Option<bool> {
 fn daemon_indicator(link: DaemonLink, service: ServiceState) -> (egui::Color32, &'static str, bool) {
     match (link, service) {
         (DaemonLink::Online, _) => (theme::GREEN, "Daemon running", true),
-        (DaemonLink::AccessDenied, _) => (theme::AMBER, "Daemon running, but Administrator rights are required", false),
+        (DaemonLink::AccessDenied, _) => (theme::AMBER, "Daemon running, but this account has no access to it", false),
         (_, ServiceState::Starting) => (theme::AMBER, "Daemon starting…", false),
         (_, ServiceState::Stopping) => (theme::AMBER, "Daemon stopping…", false),
         // The service runs but doesn't answer yet: it is still loading its projects.
@@ -981,6 +1009,25 @@ mod tests {
         assert!(stop.danger && restart.danger, "stop and restart show the caution");
         assert!(!daemon_confirmation(ServiceOp::Start).unwrap().danger, "starting is not destructive");
         assert!(daemon_confirmation(ServiceOp::SetAutoStart(true)).is_none());
+    }
+
+    #[test]
+    fn footer_labels_stay_short() {
+        assert_eq!(footer_label(DaemonLink::AccessDenied, ServiceState::Running), "No access");
+        assert_eq!(footer_label(DaemonLink::Offline, ServiceState::Stopped), "Daemon stopped");
+        assert_eq!(footer_label(DaemonLink::Offline, ServiceState::Starting), "Starting…");
+        for link in [DaemonLink::Connecting, DaemonLink::Offline, DaemonLink::AccessDenied] {
+            for state in [ServiceState::Unknown, ServiceState::NotInstalled, ServiceState::Stopped, ServiceState::Starting, ServiceState::Running, ServiceState::Stopping] {
+                assert!(footer_label(link, state).chars().count() <= 16, "fits beside the footer icons");
+            }
+        }
+    }
+
+    #[test]
+    fn project_count_uses_singular_for_one() {
+        assert_eq!(project_summary(1, 1), "1 project · 1 running");
+        assert_eq!(project_summary(3, 2), "3 projects · 2 running");
+        assert_eq!(project_summary(0, 0), "0 projects · 0 running");
     }
 
     #[test]

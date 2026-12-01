@@ -33,7 +33,7 @@ Supervise, monitor, and zero-downtime hot-swap any application — Node.js, Pyth
 - **Lifecycle Hooks**:
   - `pre_start`: Run database migrations, asset builds, or environment checks before starting (aborts safely if it fails).
   - `post_start`: Trigger cache warmups or deployment webhooks once the application is verified healthy.
-- **Native Desktop GUI ("PYN Manager")**: project list with live status, a detail view per project (public address with one-click open, memory graph, health and latency, uptime, live output), start/stop/restart/remove with clear success or error messages, and a guided **Add project** wizard (project folder with auto-detection, any command, or a Docker image) that checks names and ports as you type. The sidebar footer shows the daemon (pulsing green dot while it runs) with restart, stop/start and settings buttons. **Settings** covers the daemon (start/stop, start with Windows), global defaults (memory warnings, proxy address, timeouts, internal ports), folders and the daemon log, and shell completion; each project has its own settings under **More → Settings…**. It asks for Administrator rights (UAC) because the daemon's token is Administrators-only.
+- **Native Desktop GUI ("PYN Manager")**: project list with live status, a detail view per project (public address with one-click open, memory graph, health and latency, uptime, live output), start/stop/restart/remove with clear success or error messages, and a guided **Add project** wizard (project folder with auto-detection, any command, or a Docker image) that checks names and ports as you type. The sidebar footer shows the daemon (pulsing green dot while it runs) with restart, stop/start and settings buttons. **Settings** covers the daemon (start/stop, start with Windows), global defaults (memory warnings, proxy address, timeouts, internal ports), folders and the daemon log, and shell completion; each project has its own settings under **More → Settings…**. It opens without an administrator prompt for members of the **PYN Operators** group (see Installation).
 - **Automated Log Rotation**: app output is piped through the daemon and rotated by size (`max_log_mb`, `log_backups`); `pyn logs` and the GUI only read the end of the file. Stopped projects hold no open log file.
 - **Explicit Docker & Compose Integration**: Native `bollard` Docker Engine integration (`pyn add <image> --docker`) verifies the Docker daemon, inspects/pulls images, auto-detects `ExposedPorts`, and performs zero-downtime blue-green image swaps without touching your `Dockerfile` or CI/CD pipeline. Crashed or killed containers are removed, never left behind.
 - **Zero-Clutter Global Config Storage**: `pyn add` saves project definitions globally (`C:\pyn\data\projects\` on Windows / `/var/lib/pyn/projects/` on Linux) without polluting your repositories. If the daemon rejects a project (e.g. a port clash), nothing is saved. Inspect live details anytime with `pyn info` or edit configs with `pyn config --edit`.
@@ -186,10 +186,28 @@ sc.exe stop pyn      # Gracefully stop daemon service
 ```
 
 The installer restricts `C:\pyn` to SYSTEM and Administrators (other users can only read and run it), because
-`pyn.exe` and `config.yaml` decide what the SYSTEM service runs. The data folder (`C:\pyn\data`) is readable by
-SYSTEM and Administrators only, because its token gives full control of the daemon: run `pyn` / `pyn-gui` from an
-elevated terminal. Upgrading is just running a newer `pyn-setup.exe`: it stops the service, replaces the files,
-and starts it again (your apps come back automatically).
+`pyn.exe` and `config.yaml` decide what the SYSTEM service runs. Upgrading is just running a newer
+`pyn-setup.exe`: it stops the service, replaces the files, and starts it again (your apps come back automatically).
+
+#### Access without an administrator prompt: the "PYN Operators" group
+The installer creates the local group **PYN Operators** and adds your account. Members use PYN Manager and the
+`pyn` command from a normal terminal without a UAC prompt: the daemon lets the group read its access token
+(`C:\pyn\data`) and start, stop and query the `pyn` service. **Sign out and back in once** after installing;
+Windows applies group membership at sign-in. Everyone else gets "no access" and can open PYN Manager as
+administrator.
+
+> **Security:** the daemon runs as SYSTEM and can be told to run any program, so every member of PYN Operators
+> can effectively run programs as SYSTEM on this machine. Add only accounts you would also make administrators.
+
+**CI/CD** (unattended, so it can't answer a UAC prompt): add the account your CI runner uses, then restart the
+runner service so the new membership applies:
+```powershell
+net localgroup "PYN Operators" <ci-account> /add    # elevated, once
+# in the pipeline:
+pyn restart api --image myuser/api:v42             # zero-downtime deploy
+pyn list
+```
+Changing whether PYN starts with Windows stays with administrators.
 
 ### Linux (Ubuntu / Debian / RHEL)
 ```bash
@@ -199,7 +217,14 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now pyn     # config /etc/pyn, data /var/lib/pyn, logs /var/log/pyn
 sudo systemctl stop pyn             # drains and stops every app, then exits
 ```
-Run CLI commands with `sudo` (the token in `/var/lib/pyn` is owner-only).
+Run CLI commands with `sudo`, or create the `pyn` group to use PYN without it (same model and the same
+security note as PYN Operators on Windows):
+```bash
+sudo groupadd pyn
+sudo usermod -aG pyn $USER        # and the CI user
+sudo systemctl restart pyn        # gives the group the data dir (root:pyn, 2770) and the token (0640)
+# sign out and back in, then: pyn list
+```
 
 ### Docker
 `packaging/docker/Dockerfile` runs PYN as the supervisor inside a container (tini as PID 1, non-root user,

@@ -35,6 +35,8 @@ fn main() -> Result<(), eframe::Error> {
             .with_icon(icon)
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([920.0, 580.0]),
+        // Open in the middle of the screen instead of wherever Windows places new windows.
+        centered: true,
         ..Default::default()
     };
 

@@ -159,8 +159,12 @@ pub fn project_state(status: &str, health: &str) -> (Color32, &'static str) {
         (GREEN, "Running")
     } else if running && health.starts_with("Degraded") {
         (AMBER, "Degraded")
+    } else if running && health == "Docker not running" {
+        (RED, "Docker stopped")
     } else if running {
         (AMBER, "Starting")
+    } else if health == "Waiting for Docker" {
+        (AMBER, "Waiting for Docker")
     } else if health == "Crashed" {
         (RED, "Crashed")
     } else if health == "Failed" {
@@ -192,6 +196,8 @@ mod tests {
         assert_eq!(project_state("RUNNING", "Starting").1, "Starting");
         assert_eq!(project_state("STOPPED", "Crashed").1, "Crashed");
         assert_eq!(project_state("STOPPED", "Offline").1, "Stopped");
+        assert_eq!(project_state("RUNNING", "Docker not running"), (RED, "Docker stopped"));
+        assert_eq!(project_state("STOPPED", "Waiting for Docker").1, "Waiting for Docker");
     }
 
     #[test]

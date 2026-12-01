@@ -65,43 +65,178 @@ fn resolve_layout() -> Layout {
     under_root(home.join(".pyn"))
 }
 
-/// Restricts a directory to its owner (Unix 0700) or to SYSTEM + Administrators (Windows protected DACL).
+/// Windows local group whose members may control PYN without administrator rights (PYN Manager without a UAC
+/// prompt, the CLI from a normal terminal, CI). Created by the installer. Members can make the SYSTEM service run
+/// any program, so membership is equivalent to administrator rights on this machine.
+pub const OPERATORS_GROUP_WINDOWS: &str = "PYN Operators";
+/// Unix group with the same role (`sudo groupadd pyn && sudo usermod -aG pyn <user>`).
+pub const OPERATORS_GROUP_UNIX: &str = "pyn";
+
+/// Windows permissions (SDDL) of the data folder: full control for SYSTEM and Administrators, plus Modify
+/// (read the token, write project files; no right to change permissions) for the operators group when it
+/// exists. Protected, so nothing is inherited from `C:\` (which grants every user access).
+pub fn data_dir_sddl(operators_sid: Option<&str>) -> String {
+    let mut sddl = String::from("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    if let Some(sid) = operators_sid.filter(|sid| is_sid_string(sid)) {
+        sddl.push_str(&format!("(A;OICI;0x1301bf;;;{})", sid));
+    }
+    sddl
+}
+
+/// `S-1-5-21-…`: only digits and dashes, so it can't change the meaning of the SDDL it is put into.
+pub fn is_sid_string(sid: &str) -> bool {
+    sid.starts_with("S-1-") && sid.len() > 4 && sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-')
+}
+
+/// Unix mode of the data dir: owner only, or owner + operators group (setgid: new files keep the group).
+pub fn unix_data_dir_mode(has_operators_group: bool) -> u32 {
+    if has_operators_group {
+        0o2770
+    } else {
+        0o700
+    }
+}
+
+/// Unix mode of the token file: readable by the operators group when it exists.
+pub fn unix_token_mode(has_operators_group: bool) -> u32 {
+    if has_operators_group {
+        0o640
+    } else {
+        0o600
+    }
+}
+
+/// Restricts the data directory: Windows protected DACL (SYSTEM, Administrators, PYN Operators); Unix owner-only
+/// or owner + `pyn` group. Only the directory's owner (the daemon / an administrator) can change it; for other
+/// callers, such as an operator's CLI, this quietly does nothing.
 pub fn secure_private_dir(dir: &Path) {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+    unix_acl::protect_dir(dir);
+    #[cfg(windows)]
+    windows_acl::protect_dir(dir);
+}
+
+/// Gives the token file the mode that matches the data dir (Unix; Windows files inherit the folder's DACL).
+pub fn secure_token_file(path: &Path) {
+    #[cfg(unix)]
+    unix_acl::protect_token(path);
+    #[cfg(windows)]
+    let _ = path;
+}
+
+#[cfg(windows)]
+pub use windows_acl::{local_group_sid, operators_group_sid};
+
+#[cfg(unix)]
+mod unix_acl {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    use super::{unix_data_dir_mode, unix_token_mode, OPERATORS_GROUP_UNIX};
+
+    fn operators_gid() -> Option<nix::unistd::Gid> {
+        nix::unistd::Group::from_name(OPERATORS_GROUP_UNIX).ok().flatten().map(|g| g.gid)
+    }
+
+    /// Only the owner may change permissions; anyone else (an operator's CLI) leaves them alone.
+    fn owned_by_me(path: &Path) -> bool {
+        std::fs::metadata(path).map(|m| m.uid() == nix::unistd::geteuid().as_raw()).unwrap_or(false)
+    }
+
+    pub fn protect_dir(dir: &Path) {
+        if !owned_by_me(dir) {
+            return;
+        }
+        let gid = operators_gid();
+        if let Some(gid) = gid {
+            if let Err(e) = nix::unistd::chown(dir, None, Some(gid)) {
+                tracing::warn!("Could not give {:?} to group '{}': {}", dir, OPERATORS_GROUP_UNIX, e);
+            }
+        }
+        if let Err(e) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(unix_data_dir_mode(gid.is_some()))) {
             tracing::warn!("Could not restrict permissions on {:?}: {}", dir, e);
         }
     }
-    #[cfg(windows)]
-    windows_acl::protect_dir(dir);
+
+    pub fn protect_token(path: &Path) {
+        if !owned_by_me(path) {
+            return;
+        }
+        let mode = unix_token_mode(operators_gid().is_some());
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+            tracing::warn!("Could not set permissions on {:?}: {}", path, e);
+        }
+    }
 }
 
 #[cfg(windows)]
 mod windows_acl {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
-    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
+    use windows_sys::core::PWSTR;
+    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, PSID};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        GetSecurityDescriptorDacl, LookupAccountNameW, SidTypeAlias, DACL_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SID_NAME_USE,
     };
 
-    /// Full control for SYSTEM and Administrators only, inherited by files and subfolders,
-    /// with inheritance from C:\ cut off (C:\ grants Users read access by default).
-    const SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    use super::{data_dir_sddl, OPERATORS_GROUP_WINDOWS};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// SID of this computer's local "PYN Operators" group, if it exists.
+    pub fn operators_group_sid() -> Option<String> {
+        local_group_sid(OPERATORS_GROUP_WINDOWS)
+    }
+
+    /// SID of a local group of this computer. Qualified with the computer name and required to be a local group
+    /// (alias), so a same-named domain group or user never matches.
+    pub fn local_group_sid(name: &str) -> Option<String> {
+        let computer = std::env::var("COMPUTERNAME").ok().filter(|c| !c.is_empty())?;
+        let account = wide(&format!("{}\\{}", computer, name));
+        unsafe {
+            let (mut sid_len, mut domain_len, mut kind): (u32, u32, SID_NAME_USE) = (0, 0, 0);
+            // First call: ask for the buffer sizes.
+            LookupAccountNameW(std::ptr::null(), account.as_ptr(), std::ptr::null_mut(), &mut sid_len, std::ptr::null_mut(), &mut domain_len, &mut kind);
+            if sid_len == 0 {
+                return None; // the group doesn't exist
+            }
+            let mut sid = vec![0u8; sid_len as usize];
+            let mut domain = vec![0u16; domain_len.max(1) as usize];
+            let found = LookupAccountNameW(
+                std::ptr::null(),
+                account.as_ptr(),
+                sid.as_mut_ptr() as PSID,
+                &mut sid_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut kind,
+            );
+            if found == 0 || kind != SidTypeAlias {
+                return None;
+            }
+            let mut text: PWSTR = std::ptr::null_mut();
+            if ConvertSidToStringSidW(sid.as_mut_ptr() as PSID, &mut text) == 0 || text.is_null() {
+                return None;
+            }
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let result = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text as _);
+            Some(result)
+        }
+    }
+
     pub fn protect_dir(dir: &Path) {
+        let sddl = data_dir_sddl(operators_group_sid().as_deref());
         unsafe {
             let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(SDDL).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(&sddl).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
                 tracing::warn!("Could not build the security descriptor for {:?}", dir);
                 return;
             }
@@ -110,6 +245,7 @@ mod windows_acl {
             let mut dacl = std::ptr::null_mut();
             if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) != 0 && present != 0 {
                 let path: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                // Also propagates the inheritable entries to existing files (e.g. an older auth.token).
                 let status = SetNamedSecurityInfoW(
                     path.as_ptr(),
                     SE_FILE_OBJECT,
@@ -120,12 +256,53 @@ mod windows_acl {
                     std::ptr::null(),
                 );
                 if status != ERROR_SUCCESS {
-                    // Expected when a non-admin CLI runs against an existing system install.
+                    // Expected when an operator's (non-administrator) CLI or GUI starts: only admins may change it.
                     tracing::debug!("Could not restrict ACL on {:?} (error {})", dir, status);
                 }
             }
             LocalFree(sd as _);
         }
+    }
+}
+
+#[cfg(test)]
+mod acl_tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_sddl_adds_the_operators_group_only_when_it_exists() {
+        assert_eq!(data_dir_sddl(None), "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        let with_group = data_dir_sddl(Some("S-1-5-21-1111-2222-3333-1001"));
+        assert!(with_group.ends_with("(A;OICI;0x1301bf;;;S-1-5-21-1111-2222-3333-1001)"), "{}", with_group);
+        assert!(with_group.starts_with("D:P"), "stays protected from C:\\ inheritance");
+    }
+
+    #[test]
+    fn malformed_sids_are_never_put_into_the_sddl() {
+        assert_eq!(data_dir_sddl(Some("S-1-5)(A;OICI;FA;;;WD")), data_dir_sddl(None), "no injected 'Everyone' entry");
+        assert!(!is_sid_string("S-1-"));
+        assert!(is_sid_string("S-1-5-32-544"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_group_lookup_returns_a_sid_or_nothing() {
+        assert_eq!(local_group_sid("pyn-no-such-group-for-tests"), None);
+        // Docker Desktop creates the local group docker-users; where it exists, the lookup must yield its SID.
+        if let Some(sid) = local_group_sid("docker-users") {
+            eprintln!("docker-users resolved to {}", sid);
+            assert!(is_sid_string(&sid), "{}", sid);
+        }
+        // Built-in groups are not local groups of this computer and must not match.
+        assert_eq!(local_group_sid("Administrators"), None);
+    }
+
+    #[test]
+    fn unix_modes_follow_the_group() {
+        assert_eq!(unix_data_dir_mode(false), 0o700);
+        assert_eq!(unix_data_dir_mode(true), 0o2770);
+        assert_eq!(unix_token_mode(false), 0o600);
+        assert_eq!(unix_token_mode(true), 0o640);
     }
 }
 

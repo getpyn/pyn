@@ -76,27 +76,29 @@ Name: "{autodesktop}\PYN"; Filename: "{app}\{#MyGuiExeName}"; Components: full g
 ; 1. Register the Windows Service, or update an existing one in place. `create` fails harmlessly when it already
 ;    exists; `config` then always applies the current settings. Never delete + re-create: a service still open
 ;    somewhere (e.g. services.msc) stays "marked for deletion", the re-create fails and PYN is left without one.
-Filename: "{sys}\sc.exe"; Parameters: "create pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; Flags: runhidden waituntilterminated
-Filename: "{sys}\sc.exe"; Parameters: "config pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "create pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; StatusMsg: "Registering the PYN service..."; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "config pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; StatusMsg: "Registering the PYN service..."; Flags: runhidden waituntilterminated
 
 ; 2. Restart the service automatically if it crashes or exits with an error (5s, 30s, then every 60s; the counter
 ;    resets daily), then start it (it also starts on boot, with no terminal window).
-Filename: "{sys}\sc.exe"; Parameters: "failure pyn reset= 86400 actions= restart/5000/restart/30000/restart/60000"; Flags: runhidden waituntilterminated
-Filename: "{sys}\sc.exe"; Parameters: "failureflag pyn 1"; Flags: runhidden waituntilterminated
-Filename: "{sys}\sc.exe"; Parameters: "start pyn"; Flags: runhidden
+Filename: "{sys}\sc.exe"; Parameters: "failure pyn reset= 86400 actions= restart/5000/restart/30000/restart/60000"; StatusMsg: "Setting up automatic restart..."; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "failureflag pyn 1"; StatusMsg: "Setting up automatic restart..."; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "start pyn"; StatusMsg: "Starting the PYN service..."; Flags: runhidden
 
 ; 3. PowerShell tab completion, always on for CLI installs. Adds a hook to the PowerShell profile of the account
 ;    running setup (idempotent); it never changes the execution policy.
-Filename: "{app}\{#MyAppExeName}"; Parameters: "completion --install"; Flags: runhidden waituntilterminated; Components: full cli
+Filename: "{app}\{#MyAppExeName}"; Parameters: "completion --install"; StatusMsg: "Installing PowerShell tab completion..."; Flags: runhidden waituntilterminated; Components: full cli
 
-; 4. Launch the desktop GUI on wizard completion (for Full or GUI)
-; shellexec: pyn-gui.exe's manifest requires Administrator, which only the Windows shell can grant (UAC).
+; 4. Launch the desktop GUI on wizard completion (for Full or GUI). Post-install entries run as the signed-in
+;    user, not elevated; pyn-gui.exe's manifest is asInvoker, so no UAC prompt either way.
 Filename: "{app}\{#MyGuiExeName}"; Description: "Launch PYN Manager"; Flags: nowait postinstall skipifsilent shellexec; Components: full gui
 
 [UninstallRun]
 ; Stop and remove the Windows Service before files get deleted
 Filename: "{sys}\net.exe"; Parameters: "stop pyn"; Flags: runhidden waituntilterminated; RunOnceId: "StopPynService"
 Filename: "{sys}\sc.exe"; Parameters: "delete pyn"; Flags: runhidden waituntilterminated; RunOnceId: "DeletePynService"
+; The group only exists for PYN.
+Filename: "{sys}\net.exe"; Parameters: "localgroup ""PYN Operators"" /delete"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteOperatorsGroup"
 
 [UninstallDelete]
 Type: files; Name: "{app}\{#MyAppExeName}"
@@ -106,6 +108,7 @@ Type: files; Name: "{app}\{#MyGuiExeName}"
 const
   EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
   ServiceName = 'pyn';
+  OperatorsGroup = 'PYN Operators';
 
 function RunHidden(const Filename, Params: string): Integer;
 var
@@ -145,8 +148,48 @@ begin
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"');
 end;
 
-{ Runs before any file is copied. }
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+{ Members of this local group control PYN without a UAC prompt: PYN Manager, the pyn CLI in a normal terminal,
+  CI accounts. The daemon (pyn-core path.rs, pyn-daemon windows_service.rs) grants the group access to the data
+  folder and to the service whenever it starts. Members can make the SYSTEM service run any program, so the
+  group is as powerful as Administrators: only the installing account is added here; CI accounts are added on
+  purpose by an administrator (net localgroup "PYN Operators" <account> /add). }
+procedure SetupOperatorsGroup(const Dir: string);
+var
+  NetExe, Account, Config: string;
+begin
+  NetExe := ExpandConstant('{sys}\net.exe');
+  { Fails harmlessly when the group already exists. }
+  RunHidden(NetExe, 'localgroup "' + OperatorsGroup + '" /add /comment:"Can control PYN without administrator rights. Members can run programs as SYSTEM through PYN."');
+  Account := ExpandConstant('{username}');
+  if GetEnv('USERDOMAIN') <> '' then
+    Account := GetEnv('USERDOMAIN') + '\' + Account;
+  { Fails harmlessly when the account is already a member. }
+  RunHidden(NetExe, 'localgroup "' + OperatorsGroup + '" "' + Account + '" /add');
+
+  { Settings > Defaults writes config.yaml; everything else in the PYN folder stays Administrators-only. }
+  Config := AddBackslash(Dir) + 'config.yaml';
+  if not FileExists(Config) then
+    SaveStringToFile(Config, '', False);
+  RunHidden(ExpandConstant('{sys}\icacls.exe'), '"' + Config + '" /grant "' + OperatorsGroup + ':(M)"');
+end;
+
+var
+  PreparePage: TOutputMarqueeProgressWizardPage;
+  PrepareDone: Boolean;
+  PrepareError: string;
+
+procedure ShowPrepareStep(const Text: string);
+begin
+  if PreparePage <> nil then
+  begin
+    PreparePage.SetText(Text, '');
+    PreparePage.Animate;
+  end;
+end;
+
+{ Everything that must happen before files are copied. Runs once: from the Install click (with the progress
+  page) or, when no page was shown (silent installs), from PrepareToInstall. Returns an error message or ''. }
+function PrepareSystem: string;
 var
   AppDir: string;
 begin
@@ -155,18 +198,43 @@ begin
 
   { An upgrade replaces pyn.exe, which the running service holds open. net stop waits while the service drains
     its apps (they come back when it starts again); on a first install there is no service and it just fails. }
+  ShowPrepareStep('Stopping the PYN service (running apps are given time to finish)...');
   RunHidden(ExpandConstant('{sys}\net.exe'), 'stop ' + ServiceName);
+
+  ShowPrepareStep('Closing PYN Manager and pyn commands...');
   CloseRunningPyn(AppDir);
 
   { Lock the folder before the files land in it, so they are never writable by other users, not even briefly. }
+  ShowPrepareStep('Securing ' + AppDir + '...');
   if not ForceDirectories(AppDir) then
   begin
     Result := 'Could not create ' + AppDir + '.';
     exit;
   end;
   if not LockDownInstallDir(AppDir) then
+  begin
     Result := 'Could not restrict the permissions of ' + AppDir + ' (icacls failed). ' +
       'Setup stopped so that PYN, which runs as SYSTEM, is never installed in a folder other users can modify.';
+    exit;
+  end;
+
+  ShowPrepareStep('Adding your account to "' + OperatorsGroup + '"...');
+  SetupOperatorsGroup(AppDir);
+end;
+
+procedure RunPrepareOnce;
+begin
+  if not PrepareDone then
+  begin
+    PrepareError := PrepareSystem;
+    PrepareDone := True;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  RunPrepareOnce;
+  Result := PrepareError;
 end;
 
 procedure EnvAddPath(Path: string);
@@ -208,6 +276,7 @@ begin
   WizardForm.TypesCombo.Visible := False;
   WizardForm.ComponentsList.Top := WizardForm.TypesCombo.Top;
   WizardForm.ComponentsList.Height := WizardForm.ComponentsList.Height + WizardForm.TypesCombo.Height;
+  PreparePage := CreateOutputMarqueeProgressPage('Preparing to Install', 'Getting this computer ready for PYN.');
 end;
 
 procedure ComponentsListClick(Sender: TObject);
@@ -233,6 +302,16 @@ begin
     begin
       MsgBox('Please select an installation option to continue.', mbError, MB_OK);
       Result := False;
+    end;
+  end
+  else if CurPageID = wpReady then
+  begin
+    { Shown instead of the blank "Preparing to Install" page; an error is reported by PrepareToInstall. }
+    PreparePage.Show;
+    try
+      RunPrepareOnce;
+    finally
+      PreparePage.Hide;
     end;
   end;
 end;

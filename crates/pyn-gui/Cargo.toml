@@ -36,3 +36,5 @@ winresource = "0.1"
 [target.'cfg(windows)'.dependencies]
 # Start/stop/query the `pyn` Windows service from the GUI (same crate the daemon uses to run as a service).
 windows-service = "0.7"
+# "Open as administrator": relaunch PYN Manager elevated (ShellExecuteW "runas") for accounts without access.
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

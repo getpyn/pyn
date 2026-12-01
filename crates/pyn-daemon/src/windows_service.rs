@@ -4,7 +4,7 @@ pub mod service {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
-    use tracing::{error, info};
+    use tracing::{error, info, warn};
     use windows_service::{
         define_windows_service,
         service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType},
@@ -26,8 +26,40 @@ pub mod service {
 
     fn pyn_service_main(_arguments: Vec<OsString>) {
         let _log_guard = crate::init_daemon_logging();
+        grant_operators_service_access();
         if let Err(e) = run_service() {
             error!("Error running Windows service: {}", e);
+        }
+    }
+
+    /// Windows' default permissions for a service (what `sc create` sets).
+    const DEFAULT_SERVICE_DACL: &str =
+        "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+    /// Query status and configuration, start, stop, interrogate. Deliberately not "change configuration".
+    const OPERATORS_SERVICE_RIGHTS: &str = "CCLCSWRPWPDTLOCRRC";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// The service's permissions: the Windows default, plus start/stop/query for the PYN Operators group.
+    pub fn service_sddl(operators_sid: Option<&str>) -> String {
+        match operators_sid.filter(|sid| pyn_core::is_sid_string(sid)) {
+            Some(sid) => format!("{}(A;;{};;;{})", DEFAULT_SERVICE_DACL, OPERATORS_SERVICE_RIGHTS, sid),
+            None => DEFAULT_SERVICE_DACL.to_string(),
+        }
+    }
+
+    /// Lets members of "PYN Operators" start, stop and query this service without administrator rights (PYN
+    /// Manager's daemon controls, CI). Applied at every start (the service runs as SYSTEM), so adding the group
+    /// later only needs a service restart. A failure is logged; the service runs anyway.
+    fn grant_operators_service_access() {
+        use std::os::windows::process::CommandExt;
+        let sddl = service_sddl(pyn_core::operators_group_sid().as_deref());
+        // Full path: never pick up another sc.exe from the working directory or PATH.
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let sc = std::path::Path::new(&system_root).join("System32").join("sc.exe");
+        match std::process::Command::new(&sc).args(["sdset", SERVICE_NAME, &sddl]).creation_flags(CREATE_NO_WINDOW).output() {
+            Ok(output) if output.status.success() => info!("Service permissions set ({})", if sddl.len() > DEFAULT_SERVICE_DACL.len() { "PYN Operators may start/stop" } else { "default" }),
+            Ok(output) => warn!("Could not set the service permissions: {}", String::from_utf8_lossy(&output.stdout).trim()),
+            Err(e) => warn!("Could not run {:?}: {}", sc, e),
         }
     }
 
@@ -140,5 +172,19 @@ pub mod service {
         };
         status_handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty(), exit_code, 0, Duration::default()))?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn service_permissions_add_the_group_without_config_rights() {
+            assert_eq!(service_sddl(None), DEFAULT_SERVICE_DACL);
+            let sddl = service_sddl(Some("S-1-5-21-1-2-3-1009"));
+            assert!(sddl.ends_with("(A;;CCLCSWRPWPDTLOCRRC;;;S-1-5-21-1-2-3-1009)"), "{}", sddl);
+            assert!(!sddl[DEFAULT_SERVICE_DACL.len()..].contains("DC"), "operators may not change the service configuration");
+            assert_eq!(service_sddl(Some("S-1-1)(A;;GA;;;WD")), DEFAULT_SERVICE_DACL, "malformed SIDs are ignored");
+        }
     }
 }

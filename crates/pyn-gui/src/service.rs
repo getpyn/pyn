@@ -36,6 +36,31 @@ pub struct ServiceInfo {
     pub auto_start: Option<bool>,
 }
 
+/// Starts this program again with administrator rights (Windows shows its UAC prompt). The caller closes its
+/// own window afterwards. For accounts that are not in "PYN Operators".
+#[cfg(windows)]
+pub fn relaunch_elevated() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (verb, file) = (wide(std::ffi::OsStr::new("runas")), wide(exe.as_os_str()));
+    let result = unsafe { ShellExecuteW(0, verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    // ShellExecute convention: values above 32 mean success; below means failed or declined at the UAC prompt.
+    if result > 32 {
+        Ok(())
+    } else {
+        Err("PYN Manager was not started as administrator".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_elevated() -> Result<(), String> {
+    Err("Run PYN Manager with sudo, or add your user to the 'pyn' group".to_string())
+}
+
 /// Current state of the service.
 pub fn query() -> ServiceInfo {
     platform::query()
@@ -163,7 +188,8 @@ mod platform {
     fn describe(error: windows_service::Error) -> String {
         match error {
             windows_service::Error::Winapi(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                "access denied: PYN Manager must run as Administrator".to_string()
+                // Operators may start/stop/query; changing the start type stays with Administrators.
+                "access denied: your account is not in \"PYN Operators\", or this change needs an administrator".to_string()
             }
             windows_service::Error::Winapi(e) => e.to_string(),
             other => other.to_string(),

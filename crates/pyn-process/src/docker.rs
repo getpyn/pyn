@@ -23,6 +23,17 @@ const PROJECT_LABEL: &str = "pyn.project";
 const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Every Docker API call that is not a pull or a long-poll wait is bounded by this.
 const API_TIMEOUT: Duration = Duration::from_secs(60);
+/// "Is the engine up?" must answer quickly: it runs inside the 15 s liveness loop.
+const ENGINE_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Whether the Docker engine answers right now (e.g. false while Docker Desktop is closed).
+pub(crate) async fn engine_reachable() -> bool {
+    let check = async {
+        let client = docker().await.ok()?;
+        client.ping().await.ok()
+    };
+    matches!(tokio::time::timeout(ENGINE_CHECK_TIMEOUT, check).await, Ok(Some(_)))
+}
 
 pub struct RunningContainer {
     pub id: u64,

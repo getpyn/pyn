@@ -28,6 +28,12 @@ const WORKER_STARTUP_GRACE: Duration = Duration::from_secs(3);
 /// A hot-swap runs two copies at once; only swap when free RAM covers the new copy with this margin.
 const SWAP_MEMORY_MARGIN: f64 = 1.1;
 const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+/// Health shown for a container while the Docker engine doesn't answer.
+const DOCKER_DOWN: &str = "Docker not running";
+/// Shown for a stopped container project whose restart waits for the Docker engine.
+const WAITING_FOR_DOCKER: &str = "Waiting for Docker";
+/// How often crash recovery checks whether the Docker engine is back.
+const DOCKER_WAIT_POLL: Duration = Duration::from_secs(10);
 
 /// One running instance of a project: a process tree or a container.
 pub enum ProjectInstance {
@@ -703,6 +709,14 @@ impl Supervisor {
                 self.release_port_if_idle(name, slot).await;
                 return false;
             }
+            // A container can't start while the Docker engine is down (Docker Desktop closed, or not yet up
+            // after a reboot). Wait for it without using up restart attempts.
+            if config.is_docker() && !crate::docker::engine_reachable().await {
+                if !self.wait_for_docker(name, slot).await {
+                    return false;
+                }
+                continue;
+            }
             slot.rt().crash_count = attempt + 1;
             let delay = config.backoff_secs(attempt);
             warn!("[{}] Restarting in {}s (attempt {}/{})", name, delay, attempt + 1, config.max_restarts);
@@ -732,6 +746,27 @@ impl Supervisor {
                     }
                     rt.recovering = true;
                 }
+            }
+        }
+    }
+
+    /// Waits until the Docker engine answers. Returns false when the daemon shuts down or the project was stopped
+    /// or removed meanwhile (recovery then ends).
+    async fn wait_for_docker(&self, name: &str, slot: &Arc<Slot>) -> bool {
+        warn!("[{}] Docker is not running; the container starts as soon as Docker is available", name);
+        slot.rt().last_health_status = Some(WAITING_FOR_DOCKER.to_string());
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(DOCKER_WAIT_POLL) => {}
+                _ = self.shutdown.cancelled() => return false,
+            }
+            let still_registered = self.slot_opt(name).is_some_and(|s| Arc::ptr_eq(&s, slot));
+            if !still_registered || self.state_manager.get_target_state(name).await != TargetState::Running {
+                return false;
+            }
+            if crate::docker::engine_reachable().await {
+                info!("[{}] Docker is available again", name);
+                return true;
             }
         }
     }
@@ -870,7 +905,14 @@ impl Supervisor {
                 ProjectInstance::Process(_) => process_mb,
                 ProjectInstance::Container(c) => c.get_memory_mb().await,
             };
-            let Some(memory_mb) = memory_mb else { continue };
+            let Some(memory_mb) = memory_mb else {
+                // Not measurable right now (Docker engine down, process just exited): show "—", not a stale value.
+                let mut rt = slot.rt();
+                if rt.instance.as_ref().map(|i| i.id()) == Some(instance.id()) {
+                    rt.last_memory_mb = None;
+                }
+                continue;
+            };
 
             let (action, alert) = {
                 let mut rt = slot.rt();
@@ -955,11 +997,21 @@ impl Supervisor {
             probe_endpoint(&target).await
         });
         let results = futures_util::future::join_all(probes).await;
+        // While the Docker engine is down (e.g. Docker Desktop closed) a container can't answer, and a
+        // replacement can't start either: report that instead of counting failures toward a replacement.
+        let has_containers = targets.iter().any(|(_, _, instance, _, _)| matches!(**instance, ProjectInstance::Container(_)));
+        let docker_up = !has_containers || crate::docker::engine_reachable().await;
 
         for ((name, slot, instance, _, config), (ok, latency)) in targets.into_iter().zip(results) {
             let replace = {
                 let mut rt = slot.rt();
                 if rt.instance.as_ref().map(|i| i.id()) != Some(instance.id()) {
+                    continue;
+                }
+                if !docker_up && matches!(*instance, ProjectInstance::Container(_)) {
+                    rt.health_failures = 0;
+                    rt.last_health_latency_ms = None;
+                    rt.last_health_status = Some(DOCKER_DOWN.to_string());
                     continue;
                 }
                 rt.last_health_latency_ms = latency;
@@ -1157,10 +1209,15 @@ fn status_dto(name: &str, rt: &Runtime) -> ProjectStatusDto {
         health_endpoint: rt.config.health_check.clone(),
         health_status: match running {
             Some(_) => rt.last_health_status.clone().unwrap_or_else(|| "Starting".to_string()),
-            None => rt.last_health_status.clone().filter(|s| s == "Crashed" || s == "Failed").unwrap_or_else(|| "Offline".to_string()),
+            None => rt
+                .last_health_status
+                .clone()
+                .filter(|s| s == "Crashed" || s == "Failed" || s == WAITING_FOR_DOCKER)
+                .unwrap_or_else(|| "Offline".to_string()),
         },
         health_latency_ms: running.and(rt.last_health_latency_ms),
         memory_alert: running.and(rt.memory_alerts.current.clone()),
+        image: rt.config.image.clone(),
     }
 }
 
@@ -1183,6 +1240,9 @@ pub struct ProjectStatusDto {
     /// a newer CLI/GUI working against an older daemon that doesn't send it.
     #[serde(default)]
     pub memory_alert: Option<String>,
+    /// Docker image of a container project (its working folder means nothing there).
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

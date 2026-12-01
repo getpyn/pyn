@@ -2946,6 +2946,7 @@ dependencies = [
 name = "pyn-core"
 version = "1.0.0"
 dependencies = [
+ "nix 0.29.0",
  "rand",
  "serde",
  "serde_json",
@@ -2989,6 +2990,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-service",
+ "windows-sys 0.52.0",
  "winresource",
 ]
 

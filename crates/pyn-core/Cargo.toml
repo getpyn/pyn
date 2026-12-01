@@ -20,3 +20,7 @@ windows-sys = { version = "0.52", features = [
     "Win32_Security",
     "Win32_Security_Authorization",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# Look up the `pyn` operators group and hand it the data dir (see path::secure_private_dir).
+nix = { version = "0.29", features = ["user", "fs"] }
