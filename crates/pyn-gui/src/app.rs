@@ -30,10 +30,25 @@ const LIST_WIDTH: f32 = 290.0;
 /// Uptime and toasts change without new data, so redraw at least this often.
 const IDLE_REPAINT: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Level {
+    Ok,
+    /// Done, but with a catch the user should read (e.g. saved while the daemon was offline).
+    Warning,
+    Error,
+}
+
 struct Toast {
     text: String,
-    ok: bool,
+    level: Level,
     shown_at: Instant,
+}
+
+/// The last output read that was asked for: which project, when, and whether it was running then.
+struct LogRequest {
+    project: String,
+    at: Instant,
+    running: bool,
 }
 
 struct LogView {
@@ -51,7 +66,7 @@ pub struct PynGuiApp {
     search: String,
     memory: HashMap<String, VecDeque<f32>>,
     log: Option<LogView>,
-    log_requested: Option<(String, Instant)>,
+    log_requested: Option<LogRequest>,
     /// Projects with a start/stop/restart/remove in flight.
     busy: HashSet<String>,
     toasts: Vec<Toast>,
@@ -116,11 +131,17 @@ impl PynGuiApp {
     }
 
     /// A project now exists: close the wizard, select it, and report how its start went.
-    fn project_added(&mut self, project: String, result: Result<String, String>) {
+    fn project_added(&mut self, project: String, text: String, level: Level) {
         self.wizard = None;
         self.selected = Some(project);
-        self.toast(result);
+        self.notify(text, level);
         self.poll_now();
+    }
+
+    fn open_settings(&mut self) {
+        // Starts from the startup copy; the worker reads config.yaml again and the dialog takes it if untouched.
+        self.settings = Some(SettingsDialog::new(&self.config));
+        self.worker.send(Action::LoadConfig);
     }
 
     fn open_project_settings(&mut self, project: &str) {
@@ -134,11 +155,14 @@ impl PynGuiApp {
     }
 
     fn toast(&mut self, result: Result<String, String>) {
-        let (text, ok) = match result {
-            Ok(text) => (text, true),
-            Err(text) => (text, false),
-        };
-        self.toasts.push(Toast { text, ok, shown_at: Instant::now() });
+        match result {
+            Ok(text) => self.notify(text, Level::Ok),
+            Err(text) => self.notify(text, Level::Error),
+        }
+    }
+
+    fn notify(&mut self, text: String, level: Level) {
+        self.toasts.push(Toast { text, level, shown_at: Instant::now() });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
@@ -180,12 +204,16 @@ impl PynGuiApp {
                     self.poll_now();
                 }
                 Event::Log { project, text } => {
-                    self.log = Some(LogView { project, text });
+                    // A slow read for a project that is no longer selected must not replace the current output.
+                    if self.selected.as_deref() == Some(project.as_str()) {
+                        self.log = Some(LogView { project, text });
+                    }
                 }
                 Event::Added { project, result } => match result {
-                    // The project exists in both of these cases: close the wizard and show the project.
-                    AddResult::Added(message) => self.project_added(project, Ok(message)),
-                    AddResult::NotStarted(error) => self.project_added(project, Err(error)),
+                    // The project exists in these cases: close the wizard and show the project.
+                    AddResult::Added(message) => self.project_added(project, message, Level::Ok),
+                    AddResult::NotStarted(error) => self.project_added(project, error, Level::Error),
+                    AddResult::SavedOffline(message) => self.project_added(project, message, Level::Warning),
                     AddResult::Failed(error) => match self.wizard.as_mut() {
                         Some(wizard) => {
                             wizard.busy = false;
@@ -220,26 +248,42 @@ impl PynGuiApp {
                         (Err(error), None) => self.toast(Err(error)),
                     }
                 }
-                Event::GlobalSaved(result) => {
-                    self.service_busy = false;
-                    match (&result, self.settings.as_mut()) {
-                        (Ok(_), Some(dialog)) => dialog.saved(),
-                        (Err(error), Some(dialog)) => {
-                            dialog.busy = false;
-                            dialog.error = Some(error.clone());
-                        }
-                        _ => {}
+                Event::GlobalSaved { restart, saved, result, config } => {
+                    // Only a save with restart owns the service flag; a plain save must not clear another operation's.
+                    if restart {
+                        self.service_busy = false;
                     }
-                    if result.is_ok() {
-                        // Show what was just written (reserved ports etc.).
-                        self.config = PynConfig::load_from_file(get_default_config_path()).unwrap_or_default();
+                    if let Some(dialog) = self.settings.as_mut() {
+                        if saved {
+                            dialog.saved();
+                        }
+                        dialog.busy = false;
+                        dialog.error = result.as_ref().err().cloned();
+                    }
+                    if let Some(config) = config {
+                        // What was just written (reserved ports, shutdown deadline).
+                        self.config = *config;
                     }
                     self.toast(result);
                     self.poll_now();
                 }
-                Event::DaemonLog(text) => {
+                Event::ConfigLoaded(result) => match *result {
+                    Ok(config) => {
+                        if let Some(dialog) = self.settings.as_mut() {
+                            dialog.reload(&config);
+                        }
+                        self.config = config;
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = self.settings.as_mut() {
+                            dialog.error = Some(error);
+                        }
+                    }
+                },
+                Event::DaemonLog { file, text } => {
                     if let Some(dialog) = self.settings.as_mut() {
                         dialog.daemon_log = Some(text);
+                        dialog.daemon_log_file = file;
                     }
                 }
                 Event::CompletionDone(result) => {
@@ -252,17 +296,13 @@ impl PynGuiApp {
         }
     }
 
-    /// Reads the selected project's output when the selection changes, and every few seconds while it runs.
+    /// Reads the selected project's output when the selection changes, every few seconds while it runs, once more
+    /// after it stops (so a crash's last lines appear), and when Refresh clears the request.
     fn refresh_log_if_due(&mut self) {
         let Some(name) = self.selected.clone() else { return };
-        let shown = self.log.as_ref().is_some_and(|l| l.project == name);
         let running = self.project(&name).is_some_and(|p| p.status == "RUNNING");
-        let due = match &self.log_requested {
-            Some((requested, at)) => requested != &name || (running && at.elapsed() >= LOG_REFRESH),
-            None => true,
-        };
-        if due && (!shown || running) {
-            self.log_requested = Some((name.clone(), Instant::now()));
+        if log_read_due(self.log_requested.as_ref(), &name, running) {
+            self.log_requested = Some(LogRequest { project: name.clone(), at: Instant::now(), running });
             self.worker.send(Action::LoadLog { project: name });
         }
     }
@@ -353,7 +393,7 @@ impl PynGuiApp {
             ui.label(RichText::new(summary).size(12.0).color(theme::FAINT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icons::icon_button(ui, Icon::Gear, "Settings", true).clicked() {
-                    self.settings = Some(SettingsDialog::new(&self.config));
+                    self.open_settings();
                 }
                 if running {
                     let tip = if steady { "Stop the daemon" } else { why_disabled };
@@ -393,11 +433,13 @@ impl PynGuiApp {
             theme::pill(ui, state, state_color);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(RichText::new("More").color(theme::TEXT), |ui| {
-                    if ui.button("Settings…").clicked() {
+                    // Not while a start/stop/restart/remove runs: its result would clear the busy mark of the other.
+                    let why = "Wait until the current operation has finished";
+                    if ui.add_enabled(!busy, egui::Button::new("Settings…")).on_disabled_hover_text(why).clicked() {
                         self.open_project_settings(&name);
                         ui.close_menu();
                     }
-                    if ui.button(RichText::new("Remove project…").color(theme::RED)).clicked() {
+                    if ui.add_enabled(!busy, egui::Button::new(RichText::new("Remove project…").color(theme::RED))).on_disabled_hover_text(why).clicked() {
                         self.confirm_remove = Some(name.clone());
                         ui.close_menu();
                     }
@@ -594,7 +636,8 @@ impl PynGuiApp {
     fn add_dialog(&mut self, ctx: &egui::Context) {
         let Some(wizard) = self.wizard.as_mut() else { return };
         dim_background(ctx);
-        match wizard.show(ctx, &self.projects, self.config.reserved_ports()) {
+        let names_known = self.link == DaemonLink::Online;
+        match wizard.show(ctx, &self.projects, self.config.reserved_ports(), names_known) {
             WizardOutcome::None => {}
             WizardOutcome::Cancel => self.wizard = None,
             WizardOutcome::Submit { config, start } => self.worker.send(Action::Add { config, start }),
@@ -604,15 +647,16 @@ impl PynGuiApp {
     fn settings_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.settings.as_mut() else { return };
         dim_background(ctx);
-        match dialog.show(ctx, self.service, self.service_busy) {
+        let projects_known = self.link == DaemonLink::Online;
+        match dialog.show(ctx, self.service, self.service_busy, &self.projects, projects_known) {
             SettingsOutcome::None => {}
             SettingsOutcome::Close => self.settings = None,
-            SettingsOutcome::Save { settings, restart } => {
+            SettingsOutcome::Save { settings, original, restart } => {
                 if restart {
                     self.service_busy = true;
                 }
                 let stop_timeout = Duration::from_secs(self.config.shutdown_timeout) + STOP_GRACE;
-                self.worker.send(Action::SaveGlobal { settings, restart, stop_timeout });
+                self.worker.send(Action::SaveGlobal { settings, original, restart, stop_timeout });
             }
             SettingsOutcome::Service(op) => self.request_service(op),
             SettingsOutcome::LoadDaemonLog => self.worker.send(Action::LoadDaemonLog),
@@ -656,7 +700,11 @@ impl PynGuiApp {
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
             .show(ctx, |ui| {
                 for toast in &self.toasts {
-                    let color = if toast.ok { theme::GREEN } else { theme::RED };
+                    let color = match toast.level {
+                        Level::Ok => theme::GREEN,
+                        Level::Warning => theme::AMBER,
+                        Level::Error => theme::RED,
+                    };
                     egui::Frame::none()
                         .fill(theme::SURFACE_RAISED)
                         .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.7)))
@@ -710,6 +758,17 @@ impl eframe::App for PynGuiApp {
         self.daemon_confirm_dialog(ctx);
         self.toasts(ctx);
         ctx.request_repaint_after(IDLE_REPAINT);
+    }
+}
+
+/// Whether the selected project's output should be read now. `last` is the previous request (None after Refresh).
+fn log_read_due(last: Option<&LogRequest>, selected: &str, running: bool) -> bool {
+    match last {
+        None => true,
+        Some(last) if last.project != selected => true,
+        // It stopped (or crashed) since the last read: read once more for its final lines.
+        Some(last) if last.running && !running => true,
+        Some(last) => running && last.at.elapsed() >= LOG_REFRESH,
     }
 }
 
@@ -1037,6 +1096,21 @@ mod tests {
         assert!(low < 176.0 && low + span > 176.4, "data sits inside the range");
         let (_, wide) = sparkline_range(100.0, 400.0);
         assert_eq!(wide, 300.0, "real growth uses the real range");
+    }
+
+    #[test]
+    fn output_is_read_again_after_a_stop_and_on_refresh() {
+        let request = |project: &str, running: bool, age: Duration| LogRequest {
+            project: project.into(),
+            at: Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+            running,
+        };
+        assert!(log_read_due(None, "api", false), "Refresh clears the request");
+        assert!(log_read_due(Some(&request("web", false, Duration::ZERO)), "api", false), "another project selected");
+        assert!(log_read_due(Some(&request("api", true, Duration::ZERO)), "api", false), "it stopped since the last read");
+        assert!(!log_read_due(Some(&request("api", false, Duration::from_secs(60))), "api", false), "stopped output doesn't change");
+        assert!(!log_read_due(Some(&request("api", true, Duration::ZERO)), "api", true), "too soon");
+        assert!(log_read_due(Some(&request("api", true, LOG_REFRESH)), "api", true), "running: every few seconds");
     }
 
     #[test]

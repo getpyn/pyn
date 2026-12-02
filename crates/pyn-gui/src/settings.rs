@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align, Layout, RichText, Ui, Vec2};
 use pyn_core::{get_default_config_path, get_default_log_dir, get_pyn_data_dir, get_pyn_root, PynConfig};
+use pyn_process::ProjectStatusDto;
 
 use crate::icons;
 use crate::service::{ServiceInfo, ServiceOp, ServiceState};
@@ -46,7 +47,9 @@ impl GlobalSettings {
         }
     }
 
-    pub fn validate(&self, ipc_port: u16) -> Result<(), String> {
+    /// `projects` are the projects the daemon reports; their public ports may not fall inside the internal range,
+    /// or the daemon would skip them at its next start.
+    pub fn validate(&self, ipc_port: u16, projects: &[ProjectStatusDto]) -> Result<(), String> {
         if !(0.0..=100.0).contains(&self.memory_warn_percent) {
             return Err("Memory warning must be between 0 and 100 %".into());
         }
@@ -56,8 +59,20 @@ impl GlobalSettings {
         if self.internal_port_range_start == 0 || self.internal_port_range_start > self.internal_port_range_end {
             return Err("The internal port range must start above 0 and not end before it starts".into());
         }
-        if (self.internal_port_range_start..=self.internal_port_range_end).contains(&ipc_port) {
+        let range = self.internal_port_range_start..=self.internal_port_range_end;
+        if range.contains(&ipc_port) {
             return Err(format!("The internal port range may not include the daemon's IPC port {}", ipc_port));
+        }
+        let clashes: Vec<String> = projects
+            .iter()
+            .filter_map(|p| p.port.filter(|port| range.contains(port)).map(|port| format!("'{}' (:{})", p.name, port)))
+            .collect();
+        if !clashes.is_empty() {
+            return Err(format!(
+                "The internal port range includes the public port of {}; the daemon would skip {} at its next start",
+                clashes.join(", "),
+                if clashes.len() == 1 { "it" } else { "them" }
+            ));
         }
         if self.shutdown_timeout == 0 || self.proxy_idle_timeout == 0 {
             return Err("Timeouts must be at least 1 second".into());
@@ -66,43 +81,144 @@ impl GlobalSettings {
     }
 }
 
-/// Writes `settings` into the YAML text of `config.yaml`, keeping every other key (in particular `projects:`).
-pub fn merge_into_yaml(existing: &str, settings: &GlobalSettings) -> Result<String, String> {
-    let mut document: serde_yaml::Value = if existing.trim().is_empty() {
-        serde_yaml::Value::Mapping(Default::default())
-    } else {
-        serde_yaml::from_str(existing).map_err(|e| format!("config.yaml is not valid YAML: {}", e))?
-    };
-    let map = document.as_mapping_mut().ok_or("config.yaml must be a mapping of keys")?;
-    let mut set = |key: &str, value: serde_yaml::Value| {
-        map.insert(serde_yaml::Value::String(key.to_string()), value);
-    };
-    set("default_memory_warn_percent", settings.memory_warn_percent.into());
-    set("memory_leak_window_minutes", settings.leak_window_minutes.into());
-    set("proxy_bind_host", settings.proxy_bind_host.trim().into());
-    set("proxy_idle_timeout", settings.proxy_idle_timeout.into());
-    set("shutdown_timeout", settings.shutdown_timeout.into());
-    set("internal_port_range_start", u64::from(settings.internal_port_range_start).into());
-    set("internal_port_range_end", u64::from(settings.internal_port_range_end).into());
-    serde_yaml::to_string(&document).map_err(|e| e.to_string())
+impl GlobalSettings {
+    /// The `config.yaml` keys whose value differs from `original`, with their new YAML values.
+    fn changed_keys(&self, original: &GlobalSettings) -> Vec<(&'static str, serde_yaml::Value)> {
+        let all: [(&'static str, serde_yaml::Value, serde_yaml::Value); 7] = [
+            ("default_memory_warn_percent", self.memory_warn_percent.into(), original.memory_warn_percent.into()),
+            ("memory_leak_window_minutes", self.leak_window_minutes.into(), original.leak_window_minutes.into()),
+            ("proxy_bind_host", self.proxy_bind_host.trim().into(), original.proxy_bind_host.trim().into()),
+            ("proxy_idle_timeout", self.proxy_idle_timeout.into(), original.proxy_idle_timeout.into()),
+            ("shutdown_timeout", self.shutdown_timeout.into(), original.shutdown_timeout.into()),
+            (
+                "internal_port_range_start",
+                u64::from(self.internal_port_range_start).into(),
+                u64::from(original.internal_port_range_start).into(),
+            ),
+            (
+                "internal_port_range_end",
+                u64::from(self.internal_port_range_end).into(),
+                u64::from(original.internal_port_range_end).into(),
+            ),
+        ];
+        all.into_iter().filter(|(_, new, old)| new != old).map(|(key, new, _)| (key, new)).collect()
+    }
 }
 
-/// Saves the settings into `config.yaml` (temp file + rename, so a crash never leaves half a file).
-pub fn save(path: &Path, settings: &GlobalSettings) -> Result<(), String> {
+/// Sets top-level `keys` in the text of `config.yaml`, line by line, so comments, the order of keys and everything
+/// else (in particular `projects:`) stay exactly as they were. A key that is missing is appended.
+/// The result is checked: if anything other than these keys would read differently (an unusual layout such as a
+/// multi-line flow mapping), nothing is written and the user is asked to edit the file by hand.
+pub fn set_top_level_keys(existing: &str, keys: &[(&str, serde_yaml::Value)]) -> Result<String, String> {
+    let before = parse_mapping(existing)?;
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    for (key, value) in keys {
+        let rendered = render_scalar(value)?;
+        match lines.iter().position(|line| top_level_key(line) == Some(*key)) {
+            Some(index) => {
+                let comment = trailing_comment(&lines[index]).map(|c| format!(" {}", c)).unwrap_or_default();
+                lines[index] = format!("{}: {}{}", key, rendered, comment);
+                // A value continued on indented lines belongs to the old value.
+                while lines.get(index + 1).is_some_and(|next| is_continuation(next)) {
+                    lines.remove(index + 1);
+                }
+            }
+            None => lines.push(format!("{}: {}", key, rendered)),
+        }
+    }
+    let mut merged = lines.join("\n");
+    merged.push('\n');
+
+    let after = parse_mapping(&merged)?;
+    let edited = |k: &serde_yaml::Value| keys.iter().any(|(key, _)| k.as_str() == Some(*key));
+    let others_kept = before.iter().filter(|(k, _)| !edited(k)).all(|(k, v)| after.get(k) == Some(v))
+        && after.iter().filter(|(k, _)| !edited(k)).all(|(k, _)| before.contains_key(k));
+    let values_set = keys.iter().all(|(key, value)| after.get(*key) == Some(value));
+    if !others_kept || !values_set {
+        return Err("config.yaml is laid out in a way these settings can't be changed safely; edit it by hand".into());
+    }
+    Ok(merged)
+}
+
+fn parse_mapping(text: &str) -> Result<serde_yaml::Mapping, String> {
+    if text.trim().is_empty() {
+        return Ok(serde_yaml::Mapping::new());
+    }
+    match serde_yaml::from_str::<serde_yaml::Value>(text).map_err(|e| format!("config.yaml is not valid YAML: {}", e))? {
+        serde_yaml::Value::Mapping(map) => Ok(map),
+        serde_yaml::Value::Null => Ok(serde_yaml::Mapping::new()),
+        _ => Err("config.yaml must be a mapping of keys".into()),
+    }
+}
+
+/// The key of a top-level `key: value` line (no indentation, not a comment).
+fn top_level_key(line: &str) -> Option<&str> {
+    if line.starts_with([' ', '\t', '#', '-']) {
+        return None;
+    }
+    let (key, _) = line.split_once(':')?;
+    let key = key.trim_end();
+    (!key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).then_some(key)
+}
+
+/// An indented, non-comment line: part of the value above it.
+fn is_continuation(line: &str) -> bool {
+    line.starts_with([' ', '\t']) && !line.trim().is_empty() && !line.trim_start().starts_with('#')
+}
+
+/// The `# ...` comment at the end of a `key: value` line, if any (a `#` inside quotes is part of the value).
+fn trailing_comment(line: &str) -> Option<&str> {
+    let (_, value) = line.split_once(':')?;
+    let offset = line.len() - value.len();
+    let mut quote = None;
+    let mut previous = ' ';
+    for (i, c) in value.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '#' && previous.is_whitespace() => return Some(line[offset + i..].trim_end()),
+            None => {}
+        }
+        previous = c;
+    }
+    None
+}
+
+/// A scalar in YAML form, quoted when it needs to be (serde_yaml decides, e.g. for `::`).
+fn render_scalar(value: &serde_yaml::Value) -> Result<String, String> {
+    Ok(serde_yaml::to_string(value).map_err(|e| e.to_string())?.trim_end().to_string())
+}
+
+/// Saves the changed settings into `config.yaml`. The file is re-read right before saving so edits made meanwhile
+/// (by hand or another PYN Manager) are kept, and only the keys changed in the dialog are written.
+/// It is rewritten in place, not replaced: replacing it would drop the permission entry that lets PYN Operators
+/// save, and operators can't create files in the PYN folder anyway.
+pub fn save(path: &Path, settings: &GlobalSettings, original: &GlobalSettings) -> Result<(), String> {
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("could not read {:?}: {}", path, e)),
     };
-    let merged = merge_into_yaml(&existing, settings)?;
+    let keys = settings.changed_keys(original);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let merged = set_top_level_keys(&existing, &keys)?;
     // The daemon must still be able to read the result.
     serde_yaml::from_str::<PynConfig>(&merged).map_err(|e| format!("the new config.yaml would not load: {}", e))?;
-    let tmp = path.with_extension("yaml.tmp");
-    std::fs::write(&tmp, merged).map_err(|e| format!("could not write {:?}: {}", tmp, e))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("could not replace {:?}: {}", path, e))
+    write_in_place(path, merged.as_bytes()).map_err(|e| format!("could not write {:?}: {}", path, e))
 }
 
-/// The newest daemon log file (`pyn-daemon.<date>.log`, rotated daily) in the logs folder.
+fn write_in_place(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// The newest daemon log file (`pyn-daemon.<date>.log`, rotated daily) in the logs folder. Reads the folder, so
+/// it is only called from the worker.
 pub fn newest_daemon_log() -> Option<PathBuf> {
     std::fs::read_dir(get_default_log_dir())
         .ok()?
@@ -116,7 +232,7 @@ pub fn newest_daemon_log() -> Option<PathBuf> {
 pub enum SettingsOutcome {
     None,
     Close,
-    Save { settings: GlobalSettings, restart: bool },
+    Save { settings: GlobalSettings, original: GlobalSettings, restart: bool },
     Service(ServiceOp),
     LoadDaemonLog,
     InstallCompletion,
@@ -130,6 +246,8 @@ pub struct SettingsDialog {
     pub busy: bool,
     pub error: Option<String>,
     pub daemon_log: Option<Result<String, String>>,
+    /// File name of the daemon log shown, found by the worker.
+    pub daemon_log_file: Option<String>,
     pub completion_output: Option<Result<String, String>>,
     pub completion_busy: bool,
 }
@@ -145,12 +263,24 @@ impl SettingsDialog {
             busy: false,
             error: None,
             daemon_log: None,
+            daemon_log_file: None,
             completion_output: None,
             completion_busy: false,
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, service: ServiceInfo, service_busy: bool) -> SettingsOutcome {
+    /// The settings as they are on disk now (read by the worker when the dialog opens). Applied unless the user
+    /// already changed something or a save is running.
+    pub fn reload(&mut self, config: &PynConfig) {
+        if self.busy || self.edited != self.original {
+            return;
+        }
+        self.original = GlobalSettings::from_config(config);
+        self.edited = self.original.clone();
+        self.ipc_port = config.ipc_port;
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, service: ServiceInfo, service_busy: bool, projects: &[ProjectStatusDto], projects_known: bool) -> SettingsOutcome {
         let mut outcome = SettingsOutcome::None;
         let mut close = false;
         egui::Window::new("Settings")
@@ -181,7 +311,7 @@ impl SettingsDialog {
                     ui.vertical(|ui| {
                         let content = match self.tab {
                             Tab::Daemon => self.daemon_tab(ui, service, service_busy),
-                            Tab::Defaults => self.defaults_tab(ui),
+                            Tab::Defaults => self.defaults_tab(ui, service_busy, projects, projects_known),
                             Tab::Folders => self.folders_tab(ui),
                             Tab::About => self.about_tab(ui),
                         };
@@ -247,7 +377,7 @@ impl SettingsDialog {
         outcome
     }
 
-    fn defaults_tab(&mut self, ui: &mut Ui) -> SettingsOutcome {
+    fn defaults_tab(&mut self, ui: &mut Ui, service_busy: bool, projects: &[ProjectStatusDto], projects_known: bool) -> SettingsOutcome {
         heading(ui, "Defaults", "Saved in config.yaml. The daemon reads them when it starts.");
         let s = &mut self.edited;
         egui::Grid::new("defaults").num_columns(2).spacing([18.0, 10.0]).show(ui, |ui| {
@@ -300,9 +430,14 @@ impl SettingsDialog {
             ui.end_row();
         });
 
-        let validation = self.edited.validate(self.ipc_port);
+        let validation = self.edited.validate(self.ipc_port, projects);
         if let Err(e) = &validation {
             ui.colored_label(theme::RED, e);
+        }
+        let range_changed = (self.edited.internal_port_range_start, self.edited.internal_port_range_end)
+            != (self.original.internal_port_range_start, self.original.internal_port_range_end);
+        if range_changed && !projects_known {
+            ui.colored_label(theme::AMBER, "The daemon is offline, so the new range can't be checked against your projects' public ports.");
         }
         if let Some(e) = &self.error {
             ui.colored_label(theme::RED, e);
@@ -316,11 +451,13 @@ impl SettingsDialog {
                 ui.spinner();
                 return;
             }
-            if theme::primary_button(ui, "Save & restart daemon", ready).on_hover_text("Apps stop briefly while the daemon restarts").clicked() {
-                outcome = SettingsOutcome::Save { settings: self.edited.clone(), restart: true };
+            // Only one service operation at a time: a restart while a stop runs would fail half-way.
+            let restart_hint = if service_busy { "Wait until the daemon has started or stopped" } else { "Apps stop briefly while the daemon restarts" };
+            if theme::primary_button(ui, "Save & restart daemon", ready && !service_busy).on_hover_text(restart_hint).on_disabled_hover_text(restart_hint).clicked() {
+                outcome = SettingsOutcome::Save { settings: self.edited.clone(), original: self.original.clone(), restart: true };
             }
             if theme::secondary_button(ui, "Save", ready).on_hover_text("Applied at the next daemon start").clicked() {
-                outcome = SettingsOutcome::Save { settings: self.edited.clone(), restart: false };
+                outcome = SettingsOutcome::Save { settings: self.edited.clone(), original: self.original.clone(), restart: false };
             }
             if theme::secondary_button(ui, "Reset", changed).clicked() {
                 self.edited = self.original.clone();
@@ -344,17 +481,17 @@ impl SettingsDialog {
         egui::Grid::new("folders").num_columns(3).spacing([12.0, 8.0]).show(ui, |ui| {
             folder_row(ui, "PYN folder", &get_pyn_root(), true);
             folder_row(ui, "Settings file", &get_default_config_path(), false);
-            folder_row(ui, "Logs", &get_default_log_dir(), true);
-            // No "Open" for the data folder: it is Administrators-only, and Explorer would offer to add the
-            // current user to its permissions, undoing that protection.
+            // No "Open" for the logs and data folders: both are private (Administrators and PYN Operators),
+            // and Explorer would offer to add the current user to their permissions, undoing that protection.
+            folder_row(ui, "Logs (private)", &get_default_log_dir(), false);
             folder_row(ui, "Data (private)", &get_pyn_data_dir(), false);
         });
         ui.add_space(10.0);
         let mut outcome = SettingsOutcome::None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Daemon log").strong());
-            if let Some(path) = newest_daemon_log() {
-                hint(ui, &path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            if let Some(file) = &self.daemon_log_file {
+                hint(ui, file);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::small_button(ui, "Refresh").clicked() {
@@ -474,53 +611,104 @@ mod tests {
         GlobalSettings::from_config(&PynConfig::default())
     }
 
+    fn set(existing: &str, keys: &[(&str, serde_yaml::Value)]) -> Result<String, String> {
+        set_top_level_keys(existing, keys)
+    }
+
     #[test]
-    fn merge_keeps_projects_and_unknown_keys() {
-        let existing = "ipc_port: 46800\nprojects:\n  api:\n    cwd: C:\\apps\\api\n    port: 3000\n    cmd: node index.js\n";
-        let mut s = settings();
-        s.memory_warn_percent = 40.0;
-        s.proxy_bind_host = LOCAL_ONLY.into();
-        let merged = merge_into_yaml(existing, &s).unwrap();
+    fn only_the_given_keys_change_and_comments_stay() {
+        let existing = "# PYN settings\nipc_port: 46800 # do not change\nshutdown_timeout: 90  # seconds\nprojects:\n  api:\n    cwd: C:\\apps\\api\n    port: 3000\n    cmd: node index.js\n";
+        let merged = set(existing, &[("shutdown_timeout", 120u64.into())]).unwrap();
+        assert_eq!(
+            merged,
+            "# PYN settings\nipc_port: 46800 # do not change\nshutdown_timeout: 120 # seconds\nprojects:\n  api:\n    cwd: C:\\apps\\api\n    port: 3000\n    cmd: node index.js\n"
+        );
         let config: PynConfig = serde_yaml::from_str(&merged).unwrap();
-        assert_eq!(config.default_memory_warn_percent, 40.0);
-        assert_eq!(config.proxy_bind_host, LOCAL_ONLY);
-        assert_eq!(config.ipc_port, 46800, "untouched key kept");
         assert_eq!(config.projects["api"].cmd.as_deref(), Some("node index.js"), "projects kept");
     }
 
     #[test]
-    fn merge_into_an_empty_file() {
-        let merged = merge_into_yaml("", &settings()).unwrap();
-        assert!(serde_yaml::from_str::<PynConfig>(&merged).is_ok());
+    fn missing_keys_are_appended() {
+        let merged = set("projects: {}\n", &[("proxy_bind_host", "127.0.0.1".into()), ("proxy_idle_timeout", 60u64.into())]).unwrap();
+        assert_eq!(merged, "projects: {}\nproxy_bind_host: 127.0.0.1\nproxy_idle_timeout: 60\n");
+        assert!(serde_yaml::from_str::<PynConfig>(&set("", &[("shutdown_timeout", 5u64.into())]).unwrap()).is_ok(), "empty file");
     }
 
     #[test]
-    fn invalid_yaml_is_not_overwritten() {
-        assert!(merge_into_yaml("projects: [unclosed", &settings()).is_err());
+    fn values_are_quoted_when_yaml_needs_it() {
+        let merged = set("proxy_bind_host: 0.0.0.0\n", &[("proxy_bind_host", "::".into())]).unwrap();
+        let config: PynConfig = serde_yaml::from_str(&merged).unwrap();
+        assert_eq!(config.proxy_bind_host, "::");
+        let hash = set("proxy_bind_host: '#x' # note\n", &[("proxy_bind_host", "10.0.0.1".into())]).unwrap();
+        assert_eq!(hash, "proxy_bind_host: 10.0.0.1 # note\n", "a # inside quotes is not a comment");
+    }
+
+    #[test]
+    fn a_value_continued_on_the_next_line_is_replaced_whole() {
+        let merged = set("shutdown_timeout:\n  90\nipc_port: 46800\n", &[("shutdown_timeout", 30u64.into())]).unwrap();
+        assert_eq!(merged, "shutdown_timeout: 30\nipc_port: 46800\n");
+    }
+
+    #[test]
+    fn unusual_layouts_are_refused_not_corrupted() {
+        assert!(set("projects: [unclosed", &[("shutdown_timeout", 1u64.into())]).is_err(), "invalid YAML");
+        // A flow mapping continued on an unindented line: replacing the key line would change other keys.
+        let flow = "{shutdown_timeout: 90,\nipc_port: 46800}\n";
+        assert!(set(flow, &[("shutdown_timeout", 30u64.into())]).is_err());
     }
 
     #[test]
     fn settings_are_validated() {
-        assert!(settings().validate(46800).is_ok());
+        assert!(settings().validate(46800, &[]).is_ok());
         let mut bad = settings();
         bad.proxy_bind_host = "localhost-ish".into();
-        assert!(bad.validate(46800).is_err());
+        assert!(bad.validate(46800, &[]).is_err());
         let mut range = settings();
         range.internal_port_range_start = 46000;
         range.internal_port_range_end = 47000;
-        assert!(range.validate(46800).unwrap_err().contains("IPC"));
+        assert!(range.validate(46800, &[]).unwrap_err().contains("IPC"));
     }
 
     #[test]
-    fn save_writes_atomically() {
+    fn the_internal_range_may_not_cover_a_public_port() {
+        let mut range = settings();
+        range.internal_port_range_start = 3000;
+        range.internal_port_range_end = 3999;
+        let api = ProjectStatusDto {
+            name: "api".into(),
+            runtime: "node".into(),
+            cwd: String::new(),
+            port: Some(3000),
+            internal_port: None,
+            pid: None,
+            container_id: None,
+            status: "RUNNING".into(),
+            uptime_secs: None,
+            memory_mb: None,
+            health_endpoint: "/".into(),
+            health_status: "Online".into(),
+            health_latency_ms: None,
+            memory_alert: None,
+            image: None,
+        };
+        assert!(range.validate(46800, std::slice::from_ref(&api)).unwrap_err().contains("'api' (:3000)"));
+        let worker = ProjectStatusDto { name: "worker".into(), port: None, ..api };
+        assert!(range.validate(46800, &[worker]).is_ok(), "workers have no public port");
+    }
+
+    #[test]
+    fn save_rewrites_the_file_in_place_with_only_the_changes() {
         let dir = std::env::temp_dir().join(format!("pyn_settings_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.yaml");
-        std::fs::write(&path, "projects: {}\n").unwrap();
-        save(&path, &settings()).unwrap();
-        assert!(std::fs::read_to_string(&path).unwrap().contains("shutdown_timeout"));
-        assert!(!dir.join("config.yaml.tmp").exists());
+        std::fs::write(&path, "# mine\nprojects: {}\n").unwrap();
+        let original = settings();
+        let mut edited = original.clone();
+        edited.shutdown_timeout = 45;
+        save(&path, &edited, &original).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine\nprojects: {}\nshutdown_timeout: 45\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file next to it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

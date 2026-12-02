@@ -7,6 +7,7 @@ use egui::{Color32, RichText, Rounding, Sense, Stroke, Ui, Vec2};
 use pyn_core::{auto_detect_project_in_dir, is_valid_project_name, HealthCheckType, PortAllocator, ProjectConfig, ReservedPorts};
 use pyn_process::ProjectStatusDto;
 
+use crate::background::{FolderPicker, Probe};
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -39,8 +40,15 @@ pub struct AddWizard {
     port: String,
     health_path: String,
     folder: String,
-    /// Result of auto-detecting the chosen folder (`Err` = nothing recognisable there).
-    detected: Option<Result<ProjectConfig, String>>,
+    /// Result of auto-detecting a folder (`Err` = nothing recognisable there), with the folder it is for. It only
+    /// counts while that is still the folder in the field.
+    detected: Option<(String, Result<ProjectConfig, String>)>,
+    detector: Probe<Result<ProjectConfig, String>>,
+    /// Whether the working folder exists, checked off the UI thread (a network path can block for seconds).
+    cwd_exists: Probe<bool>,
+    picker: FolderPicker,
+    /// Which field the open folder dialog fills.
+    picker_target: Source,
     command: String,
     cwd: String,
     /// A background worker (Celery, a queue consumer): no public port, no proxy.
@@ -71,6 +79,10 @@ impl AddWizard {
             health_path: String::new(),
             folder: String::new(),
             detected: None,
+            detector: Probe::new(detect_project),
+            cwd_exists: Probe::new(|path: &str| Path::new(path).is_dir()),
+            picker: FolderPicker::new(),
+            picker_target: Source::Folder,
             command: String::new(),
             cwd: String::new(),
             no_port: false,
@@ -82,7 +94,10 @@ impl AddWizard {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, projects: &[ProjectStatusDto], reserved: ReservedPorts) -> WizardOutcome {
+    /// `names_known`: `projects` is the daemon's current list. While the daemon is unreachable it is empty, so
+    /// a name can't be checked against the existing projects and adding is held back.
+    pub fn show(&mut self, ctx: &egui::Context, projects: &[ProjectStatusDto], reserved: ReservedPorts, names_known: bool) -> WizardOutcome {
+        self.take_picked_folder(ctx);
         let mut outcome = WizardOutcome::None;
         let mut close = false;
         egui::Window::new("Add project")
@@ -99,8 +114,8 @@ impl AddWizard {
                 ui.add_space(12.0);
                 outcome = match self.step {
                     Step::Source => self.source_step(ui),
-                    Step::Details => self.details_step(ui, projects, reserved),
-                    Step::Review => self.review_step(ui, projects, reserved),
+                    Step::Details => self.details_step(ui, projects, reserved, names_known),
+                    Step::Review => self.review_step(ui, projects, reserved, names_known),
                 };
             });
         if close {
@@ -150,14 +165,14 @@ impl AddWizard {
         })
     }
 
-    fn details_step(&mut self, ui: &mut Ui, projects: &[ProjectStatusDto], reserved: ReservedPorts) -> WizardOutcome {
+    fn details_step(&mut self, ui: &mut Ui, projects: &[ProjectStatusDto], reserved: ReservedPorts, names_known: bool) -> WizardOutcome {
         match self.source {
             Source::Folder => self.folder_fields(ui),
             Source::Command => self.command_fields(ui),
             Source::Docker => self.docker_fields(ui),
         }
         ui.add_space(10.0);
-        let checks = self.checks(projects, reserved);
+        let checks = self.checks(projects, reserved, names_known, ui.ctx());
         checks_list(ui, &checks);
         let ready = checks.iter().all(|c| c.ok);
         ui.add_space(14.0);
@@ -172,7 +187,7 @@ impl AddWizard {
         })
     }
 
-    fn review_step(&mut self, ui: &mut Ui, projects: &[ProjectStatusDto], reserved: ReservedPorts) -> WizardOutcome {
+    fn review_step(&mut self, ui: &mut Ui, projects: &[ProjectStatusDto], reserved: ReservedPorts, names_known: bool) -> WizardOutcome {
         let config = match self.build_config() {
             Ok(config) => config,
             Err(e) => {
@@ -210,7 +225,7 @@ impl AddWizard {
             });
         });
         // Re-check: another project may have taken the port while the wizard was open.
-        let stale: Vec<Check> = self.checks(projects, reserved).into_iter().filter(|c| !c.ok).collect();
+        let stale: Vec<Check> = self.checks(projects, reserved, names_known, ui.ctx()).into_iter().filter(|c| !c.ok).collect();
         if !stale.is_empty() {
             ui.add_space(8.0);
             checks_list(ui, &stale);
@@ -250,23 +265,26 @@ impl AddWizard {
     fn folder_fields(&mut self, ui: &mut Ui) {
         theme::caption(ui, "Project folder");
         ui.horizontal(|ui| {
-            let edit = ui.add(theme::input(&mut self.folder).hint_text(r"D:\projects\my-app").desired_width(400.0));
-            let browse = theme::secondary_button(ui, "Browse…", true).clicked();
-            if browse {
-                let mut dialog = rfd::FileDialog::new().set_title("Choose the project folder");
-                if Path::new(&self.folder).is_dir() {
-                    dialog = dialog.set_directory(&self.folder);
-                }
-                if let Some(folder) = dialog.pick_folder() {
-                    self.folder = folder.display().to_string();
-                    self.detect();
-                }
-            } else if edit.lost_focus() && !self.folder.trim().is_empty() {
-                self.detect();
+            ui.add(theme::input(&mut self.folder).hint_text(r"D:\projects\my-app").desired_width(400.0));
+            if theme::secondary_button(ui, "Browse…", !self.picker.is_open()).clicked() {
+                self.picker_target = Source::Folder;
+                self.picker.open("Choose the project folder", self.folder.clone(), ui.ctx());
             }
         });
+        self.refresh_detection(ui.ctx());
+        if self.folder.trim().is_empty() {
+            return;
+        }
+        if self.current_detection().is_none() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Looking at the folder…").color(theme::MUTED).size(12.5));
+            });
+            return;
+        }
         // Copied out so the fields below can be edited while the result is shown.
-        let detected = self.detected.as_ref().map(|result| match result {
+        let detected = self.current_detection().map(|result| match result {
             Ok(config) => Ok(config.runtime.clone().unwrap_or_else(|| "app".into())),
             Err(e) => Err(e.clone()),
         });
@@ -299,13 +317,9 @@ impl AddWizard {
         theme::caption(ui, "Working folder");
         ui.horizontal(|ui| {
             ui.add(theme::input(&mut self.cwd).hint_text(r"D:\projects\my-app").desired_width(400.0));
-            if theme::secondary_button(ui, "Browse…", true).clicked() {
-                if let Some(folder) = rfd::FileDialog::new().set_title("Choose the working folder").pick_folder() {
-                    self.cwd = folder.display().to_string();
-                    if self.name.is_empty() {
-                        self.name = folder_name(&folder);
-                    }
-                }
+            if theme::secondary_button(ui, "Browse…", !self.picker.is_open()).clicked() {
+                self.picker_target = Source::Command;
+                self.picker.open("Choose the working folder", self.cwd.clone(), ui.ctx());
             }
         });
         ui.checkbox(&mut self.no_port, "Background worker (no public port, e.g. Celery or a queue consumer)");
@@ -353,28 +367,57 @@ impl AddWizard {
         ui.add(theme::input(&mut self.health_path).hint_text("/healthz — empty = the port only has to accept connections").desired_width(f32::INFINITY));
     }
 
-    fn detect(&mut self) {
-        let folder = self.folder.trim().to_string();
-        self.detected = Some(match auto_detect_project_in_dir(Path::new(&folder)) {
-            Ok(config) => {
-                self.name = config.name.clone();
-                self.command = config.cmd.clone().unwrap_or_default();
-                if let Some(port) = config.port {
-                    self.port = port.to_string();
+    /// Applies a folder chosen in the dialog to the field it was opened for.
+    fn take_picked_folder(&mut self, ctx: &egui::Context) {
+        let Some(folder) = self.picker.take() else { return };
+        let text = folder.display().to_string();
+        match self.picker_target {
+            Source::Command => {
+                self.cwd = text;
+                if self.name.is_empty() {
+                    self.name = folder_name(&folder);
                 }
-                if config.health_check_type == HealthCheckType::Http {
-                    self.health_path = config.health_check.clone();
-                }
-                Ok(config)
             }
-            Err(e) => Err(format!("Nothing to run was detected in this folder ({})", e)),
-        });
+            _ => {
+                self.folder = text;
+                self.detector.start_now(self.folder.trim(), ctx);
+            }
+        }
     }
 
-    fn checks(&mut self, projects: &[ProjectStatusDto], reserved: ReservedPorts) -> Vec<Check> {
+    /// Detects the project in the folder field once typing pauses, and fills the fields from a new result.
+    fn refresh_detection(&mut self, ctx: &egui::Context) {
+        let folder = self.folder.trim().to_string();
+        if folder.is_empty() {
+            self.detected = None;
+            return;
+        }
+        if self.current_detection().is_some() {
+            return;
+        }
+        let Some(result) = self.detector.get(&folder, ctx) else { return };
+        if let Ok(config) = &result {
+            self.name = config.name.clone();
+            self.command = config.cmd.clone().unwrap_or_default();
+            if let Some(port) = config.port {
+                self.port = port.to_string();
+            }
+            if config.health_check_type == HealthCheckType::Http {
+                self.health_path = config.health_check.clone();
+            }
+        }
+        self.detected = Some((folder, result));
+    }
+
+    /// The detection result, only while it belongs to the folder currently in the field.
+    fn current_detection(&self) -> Option<&Result<ProjectConfig, String>> {
+        self.detected.as_ref().filter(|(folder, _)| folder == self.folder.trim()).map(|(_, result)| result)
+    }
+
+    fn checks(&mut self, projects: &[ProjectStatusDto], reserved: ReservedPorts, names_known: bool, ctx: &egui::Context) -> Vec<Check> {
         let mut checks = Vec::new();
         let name = self.name.trim().to_string();
-        checks.push(match check_name(&name, projects) {
+        checks.push(match check_name(&name, projects, names_known) {
             Ok(()) => Check { ok: true, text: format!("Name '{}' is available", name) },
             Err(e) => Check { ok: false, text: e },
         });
@@ -395,13 +438,14 @@ impl AddWizard {
             Source::Command => Some(self.cwd.trim()),
             Source::Docker => None,
         };
-        if let Some(problem) = folder.filter(|_| cfg!(windows)).and_then(pyn_core::windows_folder_problem) {
-            checks.push(Check { ok: false, text: capitalize(&problem) });
+        let folder_problem = folder.filter(|_| cfg!(windows)).and_then(pyn_core::windows_folder_problem);
+        if let Some(problem) = &folder_problem {
+            checks.push(Check { ok: false, text: capitalize(problem) });
         }
 
         match self.source {
             Source::Folder => {
-                if !matches!(self.detected, Some(Ok(_))) {
+                if !matches!(self.current_detection(), Some(Ok(_))) {
                     checks.push(Check { ok: false, text: "Choose a folder PYN can run".into() });
                 }
                 if self.command.trim().is_empty() {
@@ -412,8 +456,15 @@ impl AddWizard {
                 if self.command.trim().is_empty() {
                     checks.push(Check { ok: false, text: "Enter the command to run".into() });
                 }
-                if !Path::new(self.cwd.trim()).is_dir() {
-                    checks.push(Check { ok: false, text: "Choose an existing working folder".into() });
+                let cwd = self.cwd.trim().to_string();
+                // A WSL or network folder is already refused above; don't block on probing it.
+                if folder_problem.is_none() {
+                    let exists = if cwd.is_empty() { Some(false) } else { self.cwd_exists.get(&cwd, ctx) };
+                    match exists {
+                        Some(true) => {}
+                        Some(false) => checks.push(Check { ok: false, text: "Choose an existing working folder".into() }),
+                        None => checks.push(Check { ok: false, text: "Checking the working folder…".into() }),
+                    }
                 }
             }
             Source::Docker => {
@@ -437,7 +488,7 @@ impl AddWizard {
         let port = parse_port(&self.port);
         let mut config = match self.source {
             Source::Folder => {
-                let Some(Ok(detected)) = &self.detected else { return Err("No folder detected".into()) };
+                let Some(Ok(detected)) = self.current_detection() else { return Err("No folder detected".into()) };
                 let mut config = detected.clone();
                 config.name = name;
                 config.cmd = Some(self.command.trim().to_string());
@@ -478,15 +529,24 @@ pub(crate) fn parse_port(text: &str) -> Option<u16> {
     text.trim().parse::<u16>().ok().filter(|p| *p > 0)
 }
 
-fn check_name(name: &str, projects: &[ProjectStatusDto]) -> Result<(), String> {
+/// Runs on a background thread: detection reads the folder.
+fn detect_project(folder: &str) -> Result<ProjectConfig, String> {
+    auto_detect_project_in_dir(Path::new(folder)).map_err(|e| format!("Nothing to run was detected in this folder ({})", e))
+}
+
+fn check_name(name: &str, projects: &[ProjectStatusDto], names_known: bool) -> Result<(), String> {
     if name.is_empty() {
         return Err("Enter a name".into());
     }
     if !is_valid_project_name(name) {
         return Err("Use only letters, digits, '_' and '-' (max 100)".into());
     }
-    if projects.iter().any(|p| p.name == name) {
-        return Err(format!("A project named '{}' already exists", name));
+    if !names_known {
+        return Err("The daemon can't be reached, so the name can't be checked against existing projects".into());
+    }
+    // Names that differ only in case share one file on Windows.
+    if let Some(existing) = projects.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+        return Err(format!("A project named '{}' already exists", existing.name));
     }
     Ok(())
 }
@@ -616,10 +676,16 @@ mod tests {
     #[test]
     fn names_must_be_valid_and_unique() {
         let projects = [project("sms", 8001)];
-        assert!(check_name("new-app", &projects).is_ok());
-        assert!(check_name("", &projects).is_err());
-        assert!(check_name("bad name", &projects).is_err());
-        assert!(check_name("sms", &projects).unwrap_err().contains("already exists"));
+        assert!(check_name("new-app", &projects, true).is_ok());
+        assert!(check_name("", &projects, true).is_err());
+        assert!(check_name("bad name", &projects, true).is_err());
+        assert!(check_name("sms", &projects, true).unwrap_err().contains("already exists"));
+        assert!(check_name("SMS", &projects, true).unwrap_err().contains("'sms'"), "case-insensitive");
+    }
+
+    #[test]
+    fn names_are_not_accepted_while_the_project_list_is_unknown() {
+        assert!(check_name("new-app", &[], false).unwrap_err().contains("can't be reached"));
     }
 
     #[test]
@@ -664,6 +730,23 @@ mod tests {
         assert_eq!(config.container_port, None, "read from the image later");
         assert_eq!(config.health_check_type, HealthCheckType::Http);
         assert_eq!(config.health_check, "/healthz");
+    }
+
+    #[test]
+    fn a_cleared_or_changed_folder_drops_the_old_detection() {
+        let mut wizard = AddWizard::new();
+        wizard.folder = r"D:\a".into();
+        let detected = ProjectConfig::for_runtime("a".into(), r"D:\a".into(), 3000, "node", Some("node .".into()));
+        wizard.detected = Some((r"D:\a".into(), Ok(detected)));
+        assert!(wizard.current_detection().is_some());
+        wizard.folder = r"D:\b".into();
+        assert!(wizard.current_detection().is_none(), "another folder");
+        wizard.folder.clear();
+        assert!(wizard.current_detection().is_none(), "empty field");
+        wizard.name = "a".into();
+        wizard.command = "node .".into();
+        wizard.port = "3000".into();
+        assert!(wizard.build_config().is_err(), "a stale detection can't be submitted");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! PYN Manager, the desktop GUI. `main.rs` only opens the window; everything else lives here.
 
 mod app;
+mod background;
 mod icons;
 mod project_settings;
 mod service;

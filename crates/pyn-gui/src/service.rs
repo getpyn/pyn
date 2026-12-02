@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 pub const SERVICE_NAME: &str = "pyn";
 /// How often a start/stop is checked for completion.
 const POLL: Duration = Duration::from_millis(300);
-/// A start that takes longer than this is reported as still in progress (the dot keeps showing "starting").
+/// A start that takes longer than this is reported as a failure (the dot keeps showing the real state).
 const START_WAIT: Duration = Duration::from_secs(60);
+/// `systemctl` and `sc.exe` answer at once; one that hangs (a stuck D-Bus) must not block the worker forever.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum ServiceState {
@@ -67,27 +69,25 @@ pub fn query() -> ServiceInfo {
 }
 
 /// Runs `op` and waits until it has taken effect. `stop_timeout` bounds a stop: the daemon drains its apps first
-/// (up to its `shutdown_timeout`).
+/// (up to its `shutdown_timeout`). A start that ends with the service stopped again, or that doesn't finish in
+/// time, is an error.
 pub fn run(op: ServiceOp, stop_timeout: Duration) -> Result<String, String> {
     match op {
         ServiceOp::Start => {
             platform::start()?;
-            Ok(wait_for(ServiceState::Running, START_WAIT, "PYN daemon started", "PYN daemon is still starting"))
+            started(wait_for(ServiceState::Running, START_WAIT), "PYN daemon started")
         }
         ServiceOp::Stop => {
             platform::stop()?;
-            Ok(wait_for(ServiceState::Stopped, stop_timeout, "PYN daemon stopped", "PYN daemon is still stopping"))
+            stopped(wait_for(ServiceState::Stopped, stop_timeout), stop_timeout)
         }
         ServiceOp::Restart => {
             if query().state != ServiceState::Stopped {
                 platform::stop()?;
-                wait_for(ServiceState::Stopped, stop_timeout, "", "");
-                if query().state != ServiceState::Stopped {
-                    return Err("the PYN daemon did not stop in time; try again".into());
-                }
+                stopped(wait_for(ServiceState::Stopped, stop_timeout), stop_timeout)?;
             }
             platform::start()?;
-            Ok(wait_for(ServiceState::Running, START_WAIT, "PYN daemon restarted", "PYN daemon is still starting"))
+            started(wait_for(ServiceState::Running, START_WAIT), "PYN daemon restarted")
         }
         ServiceOp::SetAutoStart(on) => {
             platform::set_auto_start(on)?;
@@ -96,15 +96,103 @@ pub fn run(op: ServiceOp, stop_timeout: Duration) -> Result<String, String> {
     }
 }
 
-fn wait_for(target: ServiceState, timeout: Duration, done: &str, pending: &str) -> String {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Wait {
+    Reached,
+    /// Waiting for Running, the service went back to Stopped: it exited during start-up.
+    Stopped,
+    TimedOut(ServiceState),
+}
+
+fn started(wait: Wait, done: &str) -> Result<String, String> {
+    match wait {
+        Wait::Reached => Ok(done.to_string()),
+        Wait::Stopped => Err("the PYN daemon stopped again right after starting; see the daemon log (Settings → Folders & logs)".into()),
+        Wait::TimedOut(state) => Err(format!(
+            "the PYN daemon did not finish starting within {} s (it is {}); see the daemon log",
+            START_WAIT.as_secs(),
+            describe_state(state)
+        )),
+    }
+}
+
+fn stopped(wait: Wait, timeout: Duration) -> Result<String, String> {
+    match wait {
+        Wait::Reached | Wait::Stopped => Ok("PYN daemon stopped".to_string()),
+        Wait::TimedOut(state) => Err(format!("the PYN daemon did not stop within {} s (it is {}); try again", timeout.as_secs(), describe_state(state))),
+    }
+}
+
+fn describe_state(state: ServiceState) -> &'static str {
+    match state {
+        ServiceState::Unknown => "in an unknown state",
+        ServiceState::NotInstalled => "not installed",
+        ServiceState::Stopped => "stopped",
+        ServiceState::Starting => "still starting",
+        ServiceState::Running => "running",
+        ServiceState::Stopping => "still stopping",
+    }
+}
+
+fn wait_for(target: ServiceState, timeout: Duration) -> Wait {
+    wait_until(target, timeout, query_state)
+}
+
+fn query_state() -> ServiceState {
+    query().state
+}
+
+/// Polls `state` until it reports `target`. While waiting for Running, a Stopped seen after the service has
+/// left Stopped (or once a few polls passed) means it exited during start-up, which is reported at once instead
+/// of after the whole timeout.
+fn wait_until(target: ServiceState, timeout: Duration, mut state: impl FnMut() -> ServiceState) -> Wait {
+    const POLLS_BEFORE_STOPPED_COUNTS: u32 = 5;
     let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if query().state == target {
-            return done.to_string();
+    let mut left_stopped = false;
+    let mut polls = 0;
+    loop {
+        let last = state();
+        if last == target {
+            return Wait::Reached;
+        }
+        polls += 1;
+        if target == ServiceState::Running {
+            if last == ServiceState::Stopped && (left_stopped || polls > POLLS_BEFORE_STOPPED_COUNTS) {
+                return Wait::Stopped;
+            }
+            left_stopped |= last != ServiceState::Stopped;
+        }
+        if Instant::now() >= deadline {
+            return Wait::TimedOut(last);
         }
         std::thread::sleep(POLL);
     }
-    pending.to_string()
+}
+
+/// Runs a short service-manager command and kills it if it doesn't finish within `COMMAND_TIMEOUT`.
+fn run_bounded(mut command: std::process::Command) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    let name = command.get_program().to_string_lossy().to_string();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("could not run {}: {}", name, e))?;
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            // The output is a few lines, far below the pipe buffer, so it can be read after the exit.
+            Ok(Some(_)) => return child.wait_with_output().map_err(|e| format!("could not read the output of {}: {}", name, e)),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} did not answer within {} s", name, COMMAND_TIMEOUT.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(format!("could not wait for {}: {}", name, e)),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -173,11 +261,9 @@ mod platform {
     /// `sc.exe config` changes only the start type; the windows-service API would need the full configuration.
     pub fn set_auto_start(on: bool) -> Result<(), String> {
         let mode = if on { "auto" } else { "demand" };
-        let output = std::process::Command::new("sc.exe")
-            .args(["config", SERVICE_NAME, "start=", mode])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("could not run sc.exe: {}", e))?;
+        let mut command = std::process::Command::new("sc.exe");
+        command.args(["config", SERVICE_NAME, "start=", mode]).creation_flags(CREATE_NO_WINDOW);
+        let output = super::run_bounded(command)?;
         if output.status.success() {
             Ok(())
         } else {
@@ -199,11 +285,19 @@ mod platform {
 
 #[cfg(unix)]
 mod platform {
-    use super::{ServiceInfo, ServiceState, SERVICE_NAME};
+    use super::{run_bounded, ServiceInfo, ServiceState, SERVICE_NAME};
     use std::process::Command;
 
-    fn systemctl(args: &[&str]) -> Result<String, String> {
-        let output = Command::new("systemctl").args(args).output().map_err(|e| format!("could not run systemctl: {}", e))?;
+    /// stdout of `systemctl args`, whatever its exit status (`is-active` exits non-zero for an inactive unit
+    /// but still prints the state).
+    fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
+        let mut command = Command::new("systemctl");
+        command.args(args);
+        run_bounded(command)
+    }
+
+    fn checked(args: &[&str]) -> Result<String, String> {
+        let output = systemctl(args)?;
         let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if output.status.success() {
             Ok(text)
@@ -213,32 +307,28 @@ mod platform {
         }
     }
 
+    fn stdout(args: &[&str]) -> Option<String> {
+        systemctl(args).ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    }
+
     pub fn query() -> ServiceInfo {
-        let load = systemctl(&["show", "-p", "LoadState", "--value", SERVICE_NAME]).unwrap_or_default();
-        // `is-active` exits non-zero for inactive units but still prints the state.
-        let active = Command::new("systemctl")
-            .args(["is-active", SERVICE_NAME])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        let enabled = Command::new("systemctl")
-            .args(["is-enabled", SERVICE_NAME])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled");
+        let load = stdout(&["show", "-p", "LoadState", "--value", SERVICE_NAME]).unwrap_or_default();
+        let active = stdout(&["is-active", SERVICE_NAME]).unwrap_or_default();
+        let enabled = stdout(&["is-enabled", SERVICE_NAME]).map(|s| s == "enabled");
         ServiceInfo { state: super::map_systemd(&load, &active), auto_start: enabled }
     }
 
+    // --no-block: queue the job and return; `run` then waits for the state with its own deadline.
     pub fn start() -> Result<(), String> {
-        systemctl(&["start", SERVICE_NAME]).map(|_| ())
+        checked(&["--no-block", "start", SERVICE_NAME]).map(|_| ())
     }
 
     pub fn stop() -> Result<(), String> {
-        systemctl(&["stop", SERVICE_NAME]).map(|_| ())
+        checked(&["--no-block", "stop", SERVICE_NAME]).map(|_| ())
     }
 
     pub fn set_auto_start(on: bool) -> Result<(), String> {
-        systemctl(&[if on { "enable" } else { "disable" }, SERVICE_NAME]).map(|_| ())
+        checked(&[if on { "enable" } else { "disable" }, SERVICE_NAME]).map(|_| ())
     }
 }
 
@@ -269,6 +359,55 @@ mod tests {
         assert_eq!(map_systemd("loaded", "deactivating"), ServiceState::Stopping);
         assert_eq!(map_systemd("loaded", "failed"), ServiceState::Stopped);
         assert_eq!(map_systemd("", ""), ServiceState::Unknown);
+    }
+
+    fn scripted(states: &[ServiceState]) -> impl FnMut() -> ServiceState + '_ {
+        let mut index = 0;
+        move || {
+            let state = states[index.min(states.len() - 1)];
+            index += 1;
+            state
+        }
+    }
+
+    #[test]
+    fn a_start_that_falls_back_to_stopped_fails_at_once() {
+        let states = [ServiceState::Starting, ServiceState::Starting, ServiceState::Stopped];
+        let wait = wait_until(ServiceState::Running, Duration::from_secs(30), scripted(&states));
+        assert_eq!(wait, Wait::Stopped);
+        assert!(started(wait, "ok").is_err());
+    }
+
+    #[test]
+    fn a_start_that_never_finishes_is_an_error() {
+        let wait = wait_until(ServiceState::Running, Duration::from_millis(1), scripted(&[ServiceState::Starting]));
+        assert_eq!(wait, Wait::TimedOut(ServiceState::Starting));
+        assert!(started(wait, "ok").unwrap_err().contains("still starting"));
+        assert_eq!(started(Wait::Reached, "PYN daemon started"), Ok("PYN daemon started".to_string()));
+    }
+
+    #[test]
+    fn a_stop_that_never_finishes_is_an_error() {
+        let wait = wait_until(ServiceState::Stopped, Duration::from_millis(1), scripted(&[ServiceState::Stopping]));
+        assert!(stopped(wait, Duration::from_secs(90)).unwrap_err().contains("did not stop within 90 s"));
+    }
+
+    #[test]
+    fn bounded_commands_return_their_output() {
+        #[cfg(windows)]
+        let command = {
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/C", "echo ok"]);
+            c
+        };
+        #[cfg(unix)]
+        let command = {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "echo ok"]);
+            c
+        };
+        let output = run_bounded(command).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 
     #[cfg(windows)]

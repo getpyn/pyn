@@ -43,7 +43,10 @@ pub enum Action {
     Service { op: ServiceOp, stop_timeout: Duration },
     LoadProjectInfo { project: String },
     SaveProject { config: Box<ProjectConfig>, restart: bool },
-    SaveGlobal { settings: GlobalSettings, restart: bool, stop_timeout: Duration },
+    /// `original` is what the dialog started from: only keys that differ from it are written.
+    SaveGlobal { settings: GlobalSettings, original: GlobalSettings, restart: bool, stop_timeout: Duration },
+    /// Reads `config.yaml` again (the settings dialog starts from what is on disk now).
+    LoadConfig,
     LoadDaemonLog,
     InstallCompletion,
 }
@@ -80,6 +83,8 @@ pub enum AddResult {
     Added(String),
     /// Added, but the start failed.
     NotStarted(String),
+    /// Saved and registered, but the daemon could not be reached: it loads the project when it starts.
+    SavedOffline(String),
     /// Nothing was added.
     Failed(String),
 }
@@ -96,8 +101,11 @@ pub enum Event {
     /// Boxed: a full project configuration is much larger than the other events.
     ProjectInfo { project: String, result: Box<Result<LoadedProject, String>> },
     ProjectSaved { project: String, result: Result<String, String> },
-    GlobalSaved(Result<String, String>),
-    DaemonLog(Result<String, String>),
+    /// `saved`: config.yaml was written (even if the restart that followed failed). `config` is the file as read
+    /// back afterwards.
+    GlobalSaved { restart: bool, saved: bool, result: Result<String, String>, config: Option<Box<PynConfig>> },
+    ConfigLoaded(Box<Result<PynConfig, String>>),
+    DaemonLog { file: Option<String>, text: Result<String, String> },
     CompletionDone(Result<String, String>),
 }
 
@@ -210,28 +218,46 @@ fn run(daemon: Daemon, actions: Receiver<Action>, events: Sender<Event>, in_flig
                     emit(&events, &repaint, Event::ProjectSaved { project, result });
                 });
             }
-            Action::SaveGlobal { settings, restart, stop_timeout } => {
+            Action::SaveGlobal { settings, original, restart, stop_timeout } => {
                 let (events, repaint) = (events.clone(), repaint.clone());
                 std::thread::spawn(move || {
-                    let result = settings::save(&get_default_config_path(), &settings).and_then(|()| {
-                        if restart {
-                            service::run(ServiceOp::Restart, stop_timeout).map(|_| "Settings saved and the daemon restarted".to_string())
-                        } else {
-                            Ok("Settings saved; they apply when the daemon restarts".to_string())
-                        }
-                    });
-                    emit(&events, &repaint, Event::GlobalSaved(result));
+                    let path = get_default_config_path();
+                    let (saved, result) = match settings::save(&path, &settings, &original) {
+                        Err(e) => (false, Err(e)),
+                        Ok(()) if !restart => (true, Ok("Settings saved; they apply when the daemon restarts".to_string())),
+                        Ok(()) => match service::run(ServiceOp::Restart, stop_timeout) {
+                            Ok(_) => (true, Ok("Settings saved and the daemon restarted".to_string())),
+                            Err(e) => (true, Err(format!("Settings saved, but the daemon restart failed: {}", e))),
+                        },
+                    };
+                    let config = saved.then(|| PynConfig::load_from_file(&path).ok()).flatten().map(Box::new);
+                    emit(&events, &repaint, Event::GlobalSaved { restart, saved, result, config });
                     emit(&events, &repaint, Event::Service(service::query()));
+                });
+            }
+            Action::LoadConfig => {
+                let (events, repaint) = (events.clone(), repaint.clone());
+                std::thread::spawn(move || {
+                    let path = get_default_config_path();
+                    let config = match PynConfig::load_from_file(&path) {
+                        Ok(config) => Ok(config),
+                        // No config.yaml yet: the daemon runs on the defaults.
+                        Err(_) if !path.exists() => Ok(PynConfig::default()),
+                        Err(e) => Err(format!("Could not read {:?}: {}", path, e)),
+                    };
+                    emit(&events, &repaint, Event::ConfigLoaded(Box::new(config)));
                 });
             }
             Action::LoadDaemonLog => {
                 let (events, repaint) = (events.clone(), repaint.clone());
                 std::thread::spawn(move || {
-                    let text = match settings::newest_daemon_log() {
+                    let newest = settings::newest_daemon_log();
+                    let file = newest.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+                    let text = match newest {
                         Some(path) => pyn_core::tail_lines(&path, LOG_LINES, LOG_MAX_BYTES).map_err(|e| format!("Could not read {:?}: {}", path, e)),
                         None => Ok(String::new()),
                     };
-                    emit(&events, &repaint, Event::DaemonLog(text));
+                    emit(&events, &repaint, Event::DaemonLog { file, text });
                 });
             }
             Action::InstallCompletion => {
@@ -258,9 +284,9 @@ fn run(daemon: Daemon, actions: Receiver<Action>, events: Sender<Event>, in_flig
                 });
             }
             Action::LoadLog { project } => {
-                let (events, repaint) = (events.clone(), repaint.clone());
+                let (daemon, events, repaint) = (daemon.clone(), events.clone(), repaint.clone());
                 std::thread::spawn(move || {
-                    let path = pyn_core::get_project_log_path(&project);
+                    let path = project_log_path(&daemon, &project);
                     let text = match pyn_core::tail_lines(&path, LOG_LINES, LOG_MAX_BYTES) {
                         Ok(text) => Ok(text),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
@@ -317,6 +343,8 @@ fn add_project(daemon: &Daemon, mut config: ProjectConfig, start: bool) -> AddRe
     match register_project(&config, &daemon.host, daemon.port, daemon.token.as_deref()) {
         Ok(_) => {}
         Err(RegisterError::Rejected(e)) => return AddResult::Failed(daemon_message(&e)),
+        // The file and registry entry were written; only the daemon was missing.
+        Err(RegisterError::Unreachable(e)) => return AddResult::SavedOffline(offline_message(&config.name, &e)),
         Err(e) => return AddResult::Failed(e.to_string()),
     }
     if !start {
@@ -327,6 +355,16 @@ fn add_project(daemon: &Daemon, mut config: ProjectConfig, start: bool) -> AddRe
         Ok(_) => AddResult::Added(format!("'{}' added and started", config.name)),
         Err(e) => AddResult::NotStarted(format!("'{}' was added but could not be started: {}", config.name, daemon_message(&e))),
     }
+}
+
+/// The project's configured log file as the daemon knows it (a custom `log_file` or global `log_dir`),
+/// falling back to the default location when the daemon can't be asked.
+fn project_log_path(daemon: &Daemon, project: &str) -> std::path::PathBuf {
+    let body = json!({ "project": project });
+    ipc_call(&daemon.host, daemon.port, "POST", "/info", daemon.token.as_deref(), Some(&body), 3)
+        .ok()
+        .and_then(|info| info["config"]["log_file"].as_str().map(std::path::PathBuf::from))
+        .unwrap_or_else(|| pyn_core::get_project_log_path(project))
 }
 
 /// The full configuration from the daemon (`/info`), and whether PYN stores it (so the GUI may rewrite it).
@@ -341,6 +379,7 @@ fn save_project(daemon: &Daemon, config: &ProjectConfig, restart: bool) -> Resul
     match update_project(config, &daemon.host, daemon.port, daemon.token.as_deref()) {
         Ok(_) => {}
         Err(RegisterError::Rejected(e)) => return Err(daemon_message(&e)),
+        Err(RegisterError::Unreachable(e)) => return Ok(offline_message(&config.name, &e)),
         Err(e) => return Err(e.to_string()),
     }
     if !restart {
@@ -350,6 +389,10 @@ fn save_project(daemon: &Daemon, config: &ProjectConfig, restart: bool) -> Resul
     ipc_call(&daemon.host, daemon.port, "POST", "/restart", daemon.token.as_deref(), Some(&body), LIFECYCLE_TIMEOUT_SECS)
         .map(|_| format!("'{}' saved and restarted", config.name))
         .map_err(|e| format!("'{}' was saved but did not restart: {}", config.name, daemon_message(&e)))
+}
+
+fn offline_message(project: &str, error: &str) -> String {
+    format!("'{}' was saved, but the daemon could not be reached ({}); it applies when the daemon starts", project, daemon_message(error))
 }
 
 /// Runs `pyn completion --install` with the CLI that sits next to this executable.
@@ -410,6 +453,13 @@ mod tests {
     #[test]
     fn colour_codes_are_removed() {
         assert_eq!(strip_ansi("\u{1b}[32m\u{1b}[1mok\u{1b}[0m Installed"), "ok Installed");
+    }
+
+    #[test]
+    fn offline_saves_say_they_were_kept() {
+        let text = offline_message("api", "Failed to connect to PYN daemon on 127.0.0.1:46800");
+        assert!(text.starts_with("'api' was saved"));
+        assert!(text.contains("when the daemon starts"));
     }
 
     #[test]
