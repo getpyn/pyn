@@ -15,9 +15,11 @@ use pyn_core::{
     get_or_create_auth_token, get_pyn_projects_dir, load_single_project_file, ProjectConfig,
     PynConfig, RegistryManager,
 };
-use pyn_ipc::ipc_call;
+use pyn_ipc::{ipc_call, DaemonProbe};
 use pyn_process::ProjectInfoDto;
+use service_start::ServiceStart;
 
+mod service_start;
 mod static_server;
 
 #[derive(Parser)]
@@ -632,27 +634,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Remove { project } => {
             let (host, port, token) = ensure_daemon_running().await?;
 
-            let target_name = match project {
-                Some(p) if p == "." || Path::new(&p).exists() => {
-                    let path = Path::new(&p);
-                    let yaml_candidate = if path.is_file() {
-                        Some(path.to_path_buf())
-                    } else if path.join("pyn.yaml").exists() {
-                        Some(path.join("pyn.yaml"))
-                    } else if path.join("pyn.yml").exists() {
-                        Some(path.join("pyn.yml"))
-                    } else {
-                        None
-                    };
-                    if let Some(y) = yaml_candidate {
-                        load_single_project_file(&y)
-                            .map(|c| c.name)
-                            .unwrap_or_else(|_| resolve_project_name(None, "remove"))
-                    } else {
-                        resolve_project_name(None, "remove")
-                    }
+            // Removal deletes the stored config, so it never guesses: a folder must map to exactly one
+            // project, otherwise the argument is taken as a project name or refused.
+            let target_name = match resolve_removal_target(project.as_deref()) {
+                Ok(name) => name,
+                Err(e) => {
+                    eprintln!("{} {}", "[pyn] ERROR:".red().bold(), e);
+                    std::process::exit(1);
                 }
-                other => resolve_project_name(other, "remove"),
             };
 
             let body = json!({ "project": target_name });
@@ -830,9 +819,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{}", content);
                 }
             } else if edit {
-                fs::create_dir_all(&projects_dir)?;
-                open_path_in_editor(&projects_dir)?;
-                println!("{} Opened global config folder {:?}", "✓".green().bold(), projects_dir);
+                // Not opened in Explorer: it offers to add the user to the private data folder's permissions.
+                eprintln!(
+                    "{} Name the project to edit, e.g. {}. Stored configs are in {}",
+                    "[pyn] ERROR:".red().bold(),
+                    "pyn config my-app --edit".cyan(),
+                    projects_dir.display()
+                );
+                std::process::exit(1);
             } else {
                 println!(
                     "\n{} Global config folder: {}\n",
@@ -1182,6 +1176,59 @@ fn resolve_project_name(project: Option<String>, cmd_hint: &str) -> String {
     })
 }
 
+/// The project `pyn remove [arg]` means. `.` / no argument / an existing path must resolve to a registered
+/// project whose working directory is that folder, or to the project file in it; any other argument is a
+/// project name. Unlike `resolve_project_name`, it never falls back to a folder's name.
+fn resolve_removal_target(arg: Option<&str>) -> Result<String, String> {
+    let registered = RegistryManager::new(None).list();
+    let registered_cwds: Vec<(String, PathBuf)> = registered
+        .iter()
+        .filter_map(|(name, path)| load_single_project_file(path).ok().map(|cfg| (name.clone(), PathBuf::from(cfg.cwd))))
+        .collect();
+    let path_arg = match arg {
+        None | Some(".") => Some(env::current_dir().map_err(|e| format!("cannot read the current folder: {}", e))?),
+        Some(p) if Path::new(p).exists() => Some(PathBuf::from(p)),
+        Some(_) => None,
+    };
+    match (arg, path_arg) {
+        (_, Some(path)) => {
+            if let Some(name) = project_for_path(&path, &registered_cwds) {
+                return Ok(name);
+            }
+            // `pyn rm api` next to an unrelated `api/` folder still means the project called `api`.
+            match arg.filter(|a| *a != "." && registered.contains_key(*a)) {
+                Some(name) => Ok(name.to_string()),
+                None => Err(format!(
+                    "no PYN project found for {:?}; pass the project name, e.g. 'pyn remove my-app' (see 'pyn list')",
+                    path
+                )),
+            }
+        }
+        (Some(name), None) => Ok(name.to_string()),
+        (None, None) => Err("please specify a project name, e.g. 'pyn remove my-app'".to_string()),
+    }
+}
+
+/// The project a folder or project file stands for: a project file's own name, a registered project whose
+/// `cwd` is the folder, or the `pyn.yaml` / `pyn.yml` inside it.
+fn project_for_path(path: &Path, registered_cwds: &[(String, PathBuf)]) -> Option<String> {
+    if path.is_file() {
+        return load_single_project_file(path).ok().map(|c| c.name);
+    }
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = canonical(path);
+    let mut matches = registered_cwds.iter().filter(|(_, cwd)| canonical(cwd) == dir).map(|(name, _)| name.clone());
+    if let (Some(first), None) = (matches.next(), matches.next()) {
+        return Some(first);
+    }
+    ["pyn.yaml", "pyn.yml"]
+        .iter()
+        .map(|f| path.join(f))
+        .find(|f| f.is_file())
+        .and_then(|f| load_single_project_file(&f).ok())
+        .map(|c| c.name)
+}
+
 fn fetch_all_project_names(host: &str, port: u16, token: Option<&str>) -> Vec<String> {
     match ipc_call(host, port, "GET", "/status", token, None, 5) {
         Ok(res) => {
@@ -1264,22 +1311,76 @@ fn restart_by_name(
     }
 }
 
+const SENSITIVE_KEY_PARTS: &[&str] = &[
+    "SECRET", "TOKEN", "PASSWORD", "PASS", "KEY", "AUTH", "CREDENTIAL", "PRIVATE", "COOKIE", "CERT", "SESSION", "DSN",
+    "CONN", "SALT", "SIGNING",
+];
+
 fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    upper.contains("SECRET")
-        || upper.contains("TOKEN")
-        || upper.contains("PASSWORD")
-        || upper.contains("PASS")
-        || upper.contains("KEY")
-        || upper.contains("AUTH")
+    SENSITIVE_KEY_PARTS.iter().any(|part| upper.contains(part))
 }
 
 fn mask_env_value(key: &str, val: &str) -> String {
     if is_sensitive_env_key(key) {
         "********".to_string()
     } else {
-        val.to_string()
+        mask_inline_secrets(val)
     }
+}
+
+/// Masks credentials embedded in free text (env values, commands, hooks): the password of
+/// `scheme://user:password@host` URLs and `password=` / `pwd=` pairs of connection strings.
+fn mask_inline_secrets(text: &str) -> String {
+    let masked = mask_url_passwords(text);
+    mask_password_pairs(&masked)
+}
+
+fn mask_url_passwords(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("://") {
+        let (head, tail) = rest.split_at(pos + 3);
+        out.push_str(head);
+        let authority_end = tail.find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace()).unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        match authority.rfind('@').and_then(|at| authority[..at].find(':').map(|colon| (colon, at))) {
+            Some((colon, at)) => {
+                out.push_str(&authority[..=colon]);
+                out.push_str("****");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &tail[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mask_password_pairs(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some((start, key_len)) = ["password=", "pwd="]
+        .iter()
+        .filter_map(|k| lower[search..].find(k).map(|p| (search + p, k.len())))
+        .min_by_key(|(p, _)| *p)
+    {
+        let value_start = start + key_len;
+        let value_end = text[value_start..]
+            .find(|c: char| c == ';' || c == '&' || c.is_whitespace())
+            .map_or(text.len(), |e| value_start + e);
+        out.push_str(&text[copied..value_start]);
+        if value_end > value_start {
+            out.push_str("****");
+        }
+        copied = value_end;
+        search = value_end.max(value_start);
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 fn print_project_info(info: &ProjectInfoDto) {
@@ -1307,7 +1408,7 @@ fn print_project_info(info: &ProjectInfoDto) {
     println!(
         "  {:<22} {}",
         "Command:",
-        info.config.cmd.as_deref().unwrap_or("—")
+        info.config.cmd.as_deref().map(mask_inline_secrets).unwrap_or_else(|| "—".to_string())
     );
     if let Some(ref img) = info.config.image {
         println!("  {:<22} {}", "Docker Image:", img.cyan());
@@ -1377,10 +1478,10 @@ fn print_project_info(info: &ProjectInfoDto) {
         ),
     }
     if let Some(ref pre) = info.config.pre_start {
-        println!("  {:<22} {}", "Pre-Start Hook:", pre);
+        println!("  {:<22} {}", "Pre-Start Hook:", mask_inline_secrets(pre));
     }
     if let Some(ref post) = info.config.post_start {
-        println!("  {:<22} {}", "Post-Start Hook:", post);
+        println!("  {:<22} {}", "Post-Start Hook:", mask_inline_secrets(post));
     }
     println!(
         "  {:<22} {} (max={}MB, backups={})",
@@ -1424,25 +1525,13 @@ fn open_path_in_editor(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(windows)]
     {
-        if path.is_dir() {
-            StdCommand::new("explorer").arg(path).spawn()?;
-        } else {
-            StdCommand::new("notepad").arg(path).spawn()?;
-        }
+        StdCommand::new("notepad").arg(path).spawn()?;
         Ok(())
     }
 
     #[cfg(not(windows))]
     {
-        let fallback = if path.is_dir() {
-            #[cfg(target_os = "macos")]
-            { "open" }
-            #[cfg(not(target_os = "macos"))]
-            { "xdg-open" }
-        } else {
-            "vi"
-        };
-        StdCommand::new(fallback).arg(path).status()?;
+        StdCommand::new("vi").arg(path).status()?;
         Ok(())
     }
 }
@@ -1541,8 +1630,30 @@ fn lifecycle_timeout(name: &str, host: &str, port: u16, token: Option<&str>) -> 
     }
 }
 
-/// Daemon on demand: if nothing listens on the IPC port, start `pyn daemon` fully detached.
-/// A daemon that is busy (but listening) is never duplicated.
+/// Waits until the verified daemon answers on the IPC port. A squatter on the port ends the wait with an error.
+async fn wait_for_daemon(host: &str, port: u16, deadline: Duration) -> Result<bool, String> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < deadline {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        match probe_ipc_port(host, port).await {
+            DaemonProbe::Daemon => return Ok(true),
+            DaemonProbe::NotListening => {}
+            DaemonProbe::Unverified(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+async fn probe_ipc_port(host: &str, port: u16) -> DaemonProbe {
+    let host = host.to_string();
+    tokio::task::spawn_blocking(move || pyn_ipc::probe_daemon(&host, port, Duration::from_millis(500)))
+        .await
+        .unwrap_or_else(|e| DaemonProbe::Unverified(format!("could not check the IPC port: {}", e)))
+}
+
+/// Daemon on demand. A verified daemon that is busy (but listening) is never duplicated; a port held by
+/// another program is reported, never treated as the daemon. When the PYN service is installed, it is started
+/// through the service manager; only setups without one (`PYN_ROOT`, development) get a detached `pyn daemon`.
 async fn ensure_daemon_running() -> Result<(String, u16, Option<String>), Box<dyn std::error::Error>> {
     let cfg = PynConfig::load_from_file(get_default_config_path()).unwrap_or_default();
     let token = match get_or_create_auth_token() {
@@ -1552,15 +1663,33 @@ async fn ensure_daemon_running() -> Result<(String, u16, Option<String>), Box<dy
             std::process::exit(1);
         }
     };
-
-    let addr = format!("{}:{}", cfg.ipc_host, cfg.ipc_port);
-    let listening = || {
-        addr.parse()
-            .ok()
-            .is_some_and(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(500)).is_ok())
+    let fail = |message: String| -> ! {
+        eprintln!("{} {}", "[pyn] ERROR:".red().bold(), message);
+        std::process::exit(1);
     };
-    if listening() {
-        return Ok((cfg.ipc_host, cfg.ipc_port, token));
+
+    match probe_ipc_port(&cfg.ipc_host, cfg.ipc_port).await {
+        DaemonProbe::Daemon => return Ok((cfg.ipc_host, cfg.ipc_port, token)),
+        DaemonProbe::Unverified(e) => fail(e),
+        DaemonProbe::NotListening => {}
+    }
+
+    if service_start::uses_system_service() {
+        match tokio::task::spawn_blocking(service_start::start_installed_service).await? {
+            ServiceStart::NotInstalled => {}
+            ServiceStart::Failed(e) => fail(e),
+            ServiceStart::Requested => {
+                println!("{} Starting the PYN service...", "●".cyan().bold());
+                return match wait_for_daemon(&cfg.ipc_host, cfg.ipc_port, Duration::from_secs(60)).await {
+                    Ok(true) => Ok((cfg.ipc_host, cfg.ipc_port, token)),
+                    Ok(false) => fail(format!(
+                        "the PYN service did not open its IPC port within 60s. See the logs in {:?}",
+                        pyn_core::get_default_log_dir()
+                    )),
+                    Err(e) => fail(e),
+                };
+            }
+        }
     }
 
     let mut cmd = StdCommand::new(env::current_exe()?);
@@ -1587,12 +1716,10 @@ async fn ensure_daemon_running() -> Result<(String, u16, Option<String>), Box<dy
         std::process::exit(1);
     }
 
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(5) {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        if listening() {
-            return Ok((cfg.ipc_host, cfg.ipc_port, token));
-        }
+    match wait_for_daemon(&cfg.ipc_host, cfg.ipc_port, Duration::from_secs(5)).await {
+        Ok(true) => return Ok((cfg.ipc_host, cfg.ipc_port, token)),
+        Ok(false) => {}
+        Err(e) => fail(e),
     }
     eprintln!(
         "{} The PYN daemon did not start. See {:?}",
@@ -1632,6 +1759,39 @@ mod tests {
         assert_eq!(mask_env_value("OAUTH_HEADER", "hdr"), "********");
         assert_eq!(mask_env_value("PORT", "8000"), "8000");
         assert_eq!(mask_env_value("NODE_ENV", "production"), "production");
+        assert_eq!(mask_env_value("SENTRY_DSN", "https://k@o.ingest"), "********");
+        assert_eq!(mask_env_value("DB_CONNECTION_STRING", "x"), "********");
+        assert_eq!(mask_env_value("GOOGLE_APPLICATION_CREDENTIALS", "/c.json"), "********");
+    }
+
+    #[test]
+    fn credentials_inside_values_are_masked() {
+        assert_eq!(
+            mask_env_value("DATABASE_URL", "postgres://app:s3cr3t@db:5432/erp"),
+            "postgres://app:****@db:5432/erp"
+        );
+        assert_eq!(mask_inline_secrets("redis://:pw@cache:6379 and http://plain.host/x"), "redis://:****@cache:6379 and http://plain.host/x");
+        assert_eq!(mask_inline_secrets("https://user@host/no-password"), "https://user@host/no-password");
+        assert_eq!(
+            mask_inline_secrets("Server=db;User Id=sa;Password=Hunter2;Encrypt=true"),
+            "Server=db;User Id=sa;Password=****;Encrypt=true"
+        );
+        assert_eq!(mask_inline_secrets("app --pwd=abc --port 80"), "app --pwd=**** --port 80");
+        assert_eq!(mask_inline_secrets("gunicorn erp.wsgi -b 127.0.0.1:{port}"), "gunicorn erp.wsgi -b 127.0.0.1:{port}");
+        assert_eq!(mask_inline_secrets("password="), "password=");
+    }
+
+    #[test]
+    fn removal_never_falls_back_to_a_folder_name() {
+        let dir = std::env::temp_dir().join(format!("pyn_rm_target_{}", std::process::id()));
+        fs::create_dir_all(dir.join("api")).unwrap();
+        let api = dir.join("api");
+        assert_eq!(project_for_path(&api, &[]), None, "a folder without a project is not a project");
+        let cwds = vec![("web".to_string(), dir.clone()), ("api-svc".to_string(), api.clone())];
+        assert_eq!(project_for_path(&api, &cwds).as_deref(), Some("api-svc"));
+        let shared = vec![("a".to_string(), api.clone()), ("b".to_string(), api.clone())];
+        assert_eq!(project_for_path(&api, &shared), None, "two projects in one folder: ambiguous");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

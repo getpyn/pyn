@@ -1,8 +1,7 @@
 #[cfg(windows)]
 pub mod service {
     use std::ffi::OsString;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
     use tracing::{error, info, warn};
     use windows_service::{
@@ -75,27 +74,79 @@ pub mod service {
         }
     }
 
+    /// Where the service is in its lifecycle, and the last checkpoint reported. Every status report goes through
+    /// one lock, so a late progress tick can never overwrite RUNNING or STOP_PENDING with an older state.
+    struct Lifecycle {
+        phase: Phase,
+        checkpoint: u32,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Phase {
+        Starting,
+        Running,
+        Stopping,
+        Done,
+    }
+
+    /// Bootstrap (config, leftover cleanup, Docker cleanup) normally takes seconds; a slow Docker engine can take
+    /// minutes. Progress is reported that long; after it the SCM's own start timeout applies.
+    const MAX_START_PROGRESS: Duration = Duration::from_secs(600);
+    /// Added to the daemon's shutdown_timeout for the preshutdown timeout: drain plus process teardown.
+    const PRESHUTDOWN_MARGIN: Duration = Duration::from_secs(30);
+
+    /// The next status to report for a progress tick, if any: StartPending while starting (within the cap),
+    /// StopPending while stopping.
+    fn progress_status(phase: Phase, started_for: Duration) -> Option<ServiceState> {
+        match phase {
+            Phase::Starting if started_for < MAX_START_PROGRESS => Some(ServiceState::StartPending),
+            Phase::Stopping => Some(ServiceState::StopPending),
+            _ => None,
+        }
+    }
+
+    /// Without this, Windows gives services about 10-20 s at system shutdown, far less than the default 90 s
+    /// shutdown_timeout that lets apps drain. The service runs as SYSTEM, which may change its own config.
+    fn set_preshutdown_timeout() {
+        use windows_service::service::ServiceAccess;
+        use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+        let config = pyn_core::PynConfig::load_from_file(pyn_core::get_default_config_path()).unwrap_or_default();
+        let timeout = Duration::from_secs(config.shutdown_timeout.clamp(1, 3600)) + PRESHUTDOWN_MARGIN;
+        let result = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+            .and_then(|manager| manager.open_service(SERVICE_NAME, ServiceAccess::CHANGE_CONFIG))
+            .and_then(|service| service.set_preshutdown_timeout(timeout));
+        match result {
+            Ok(()) => info!("Preshutdown timeout set to {}s", timeout.as_secs()),
+            Err(e) => warn!("Could not set the preshutdown timeout ({}); apps may get less time to stop at system shutdown", e),
+        }
+    }
+
     fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let status_handle_slot: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
+        let lifecycle = Arc::new(Mutex::new(Lifecycle { phase: Phase::Starting, checkpoint: 1 }));
         let handler_slot = Arc::clone(&status_handle_slot);
-        let stopping = Arc::new(AtomicBool::new(false));
-        let handler_stopping = Arc::clone(&stopping);
+        let handler_lifecycle = Arc::clone(&lifecycle);
 
         let event_handler = move |control_event| -> ServiceControlHandlerResult {
             match control_event {
-                ServiceControl::Stop | ServiceControl::Shutdown => {
-                    info!("Received stop/shutdown from the Service Control Manager");
-                    handler_stopping.store(true, Ordering::SeqCst);
-                    if let Some(handle) = handler_slot.get() {
-                        let _ = handle.set_service_status(status(
-                            ServiceState::StopPending,
-                            ServiceControlAccept::empty(),
-                            ServiceExitCode::Win32(0),
-                            1,
-                            STOP_PROGRESS_INTERVAL * 3,
-                        ));
+                ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
+                    info!("Received {:?} from the Service Control Manager", control_event);
+                    let mut state = handler_lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.phase != Phase::Done {
+                        state.phase = Phase::Stopping;
+                        state.checkpoint += 1;
+                        if let Some(handle) = handler_slot.get() {
+                            let _ = handle.set_service_status(status(
+                                ServiceState::StopPending,
+                                ServiceControlAccept::empty(),
+                                ServiceExitCode::Win32(0),
+                                state.checkpoint,
+                                STOP_PROGRESS_INTERVAL * 3,
+                            ));
+                        }
                     }
+                    drop(state);
                     let _ = shutdown_tx.send(true);
                     ServiceControlHandlerResult::NoError
                 }
@@ -111,29 +162,32 @@ pub mod service {
             ServiceControlAccept::empty(),
             ServiceExitCode::Win32(0),
             1,
-            Duration::from_secs(30),
+            STOP_PROGRESS_INTERVAL * 3,
         ))?;
+        set_preshutdown_timeout();
 
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
 
-        // Advance the StopPending checkpoint while shutdown drains instances (can take minutes).
-        let checkpoint = Arc::new(AtomicU32::new(1));
-        let progress_stop = Arc::new(AtomicBool::new(false));
+        // Advance the checkpoint while the daemon boots (StartPending) and while shutdown drains instances
+        // (StopPending): either can take minutes, and the SCM gives up on a service that shows no progress.
         let progress = {
-            let (stopping, checkpoint, progress_stop) = (Arc::clone(&stopping), Arc::clone(&checkpoint), Arc::clone(&progress_stop));
-            std::thread::spawn(move || {
-                while !progress_stop.load(Ordering::SeqCst) {
-                    std::thread::sleep(STOP_PROGRESS_INTERVAL);
-                    if stopping.load(Ordering::SeqCst) && !progress_stop.load(Ordering::SeqCst) {
-                        let next = checkpoint.fetch_add(1, Ordering::SeqCst) + 1;
-                        let _ = status_handle.set_service_status(status(
-                            ServiceState::StopPending,
-                            ServiceControlAccept::empty(),
-                            ServiceExitCode::Win32(0),
-                            next,
-                            STOP_PROGRESS_INTERVAL * 3,
-                        ));
-                    }
+            let lifecycle = Arc::clone(&lifecycle);
+            let started = std::time::Instant::now();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(STOP_PROGRESS_INTERVAL);
+                let mut state = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if state.phase == Phase::Done {
+                    return;
+                }
+                if let Some(pending) = progress_status(state.phase, started.elapsed()) {
+                    state.checkpoint += 1;
+                    let _ = status_handle.set_service_status(status(
+                        pending,
+                        ServiceControlAccept::empty(),
+                        ServiceExitCode::Win32(0),
+                        state.checkpoint,
+                        STOP_PROGRESS_INTERVAL * 3,
+                    ));
                 }
             })
         };
@@ -146,20 +200,25 @@ pub mod service {
                 res = &mut daemon => res,
                 ready = ready_rx => {
                     if ready.is_ok() {
-                        let _ = status_handle.set_service_status(status(
-                            ServiceState::Running,
-                            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-                            ServiceExitCode::Win32(0),
-                            0,
-                            Duration::default(),
-                        ));
+                        let mut state = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.phase == Phase::Starting {
+                            state.phase = Phase::Running;
+                            state.checkpoint = 0;
+                            let _ = status_handle.set_service_status(status(
+                                ServiceState::Running,
+                                ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
+                                ServiceExitCode::Win32(0),
+                                0,
+                                Duration::default(),
+                            ));
+                        }
                     }
                     daemon.await
                 }
             }
         });
 
-        progress_stop.store(true, Ordering::SeqCst);
+        lifecycle.lock().unwrap_or_else(|e| e.into_inner()).phase = Phase::Done;
         let _ = progress.join();
 
         // A failure exit code lets the SCM recovery actions (set by the installer) restart the service.
@@ -185,6 +244,15 @@ pub mod service {
             assert!(sddl.ends_with("(A;;CCLCSWRPWPDTLOCRRC;;;S-1-5-21-1-2-3-1009)"), "{}", sddl);
             assert!(!sddl[DEFAULT_SERVICE_DACL.len()..].contains("DC"), "operators may not change the service configuration");
             assert_eq!(service_sddl(Some("S-1-1)(A;;GA;;;WD")), DEFAULT_SERVICE_DACL, "malformed SIDs are ignored");
+        }
+
+        #[test]
+        fn progress_is_reported_only_while_pending() {
+            assert_eq!(progress_status(Phase::Starting, Duration::from_secs(5)), Some(ServiceState::StartPending));
+            assert_eq!(progress_status(Phase::Starting, MAX_START_PROGRESS), None, "a hung start is left to the SCM");
+            assert_eq!(progress_status(Phase::Stopping, Duration::from_secs(3600)), Some(ServiceState::StopPending));
+            assert_eq!(progress_status(Phase::Running, Duration::from_secs(5)), None);
+            assert_eq!(progress_status(Phase::Done, Duration::from_secs(5)), None);
         }
     }
 }

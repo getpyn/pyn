@@ -129,13 +129,13 @@ async fn respond(stream: &mut TcpStream, status: &str, extra_headers: &str, incl
 async fn locate(root: &Path, target: &str) -> Option<(PathBuf, u64)> {
     let requested = request_path(root, target)?;
     let mut path = tokio::fs::canonicalize(&requested).await.ok()?;
-    if !path.starts_with(root) {
+    if !servable(root, &path) {
         return None;
     }
     let mut meta = tokio::fs::metadata(&path).await.ok()?;
     if meta.is_dir() {
         path = tokio::fs::canonicalize(path.join("index.html")).await.ok()?;
-        if !path.starts_with(root) {
+        if !servable(root, &path) {
             return None;
         }
         meta = tokio::fs::metadata(&path).await.ok()?;
@@ -143,8 +143,33 @@ async fn locate(root: &Path, target: &str) -> Option<(PathBuf, u64)> {
     meta.is_file().then_some((path, meta.len()))
 }
 
+/// A canonical path is served only when it lies under `root` and none of its components is hidden. Checking
+/// the canonical form also catches what the request spelling can hide: symlinks, Windows 8.3 short names
+/// (`PYNYAM~1.YAM`) and letter case.
+fn servable(root: &Path, canonical: &Path) -> bool {
+    let Ok(relative) = canonical.strip_prefix(root) else { return false };
+    relative
+        .components()
+        .enumerate()
+        .all(|(i, part)| part.as_os_str().to_str().is_some_and(|s| segment_allowed(s, i == 0)))
+}
+
+/// Dotfiles and dot-folders (`.env`, `.git`) and PYN's own project files hold secrets and must never be served.
+/// Only a top-level `.well-known` (ACME challenges, security.txt) is allowed. A trailing dot or space is refused
+/// too: Windows drops them, so `pyn.yaml.` would open `pyn.yaml`.
+fn segment_allowed(segment: &str, top_level: bool) -> bool {
+    if segment.starts_with('.') {
+        return top_level && segment.eq_ignore_ascii_case(".well-known");
+    }
+    if segment.ends_with('.') || segment.ends_with(' ') {
+        return false;
+    }
+    !["pyn.yaml", "pyn.yml"].iter().any(|name| segment.eq_ignore_ascii_case(name))
+}
+
 /// Maps a request target to a path under `root`, rejecting anything that could step outside it:
-/// `..` (also percent-encoded), backslashes, drive letters / NTFS streams (`:`) and NUL bytes.
+/// `..` (also percent-encoded), backslashes, drive letters / NTFS streams (`:`) and NUL bytes, plus
+/// segments that must not be served (see `segment_allowed`).
 fn request_path(root: &Path, target: &str) -> Option<PathBuf> {
     let path = target.split(['?', '#']).next()?;
     if !path.starts_with('/') {
@@ -152,12 +177,17 @@ fn request_path(root: &Path, target: &str) -> Option<PathBuf> {
     }
     let decoded = percent_decode(path)?;
     let mut out = root.to_path_buf();
+    let mut depth = 0;
     for segment in decoded.split('/') {
         match segment {
             "" | "." => {}
             ".." => return None,
             s if s.contains(['\\', ':', '\0']) => return None,
-            s => out.push(s),
+            s if !segment_allowed(s, depth == 0) => return None,
+            s => {
+                out.push(s);
+                depth += 1;
+            }
         }
     }
     Some(out)
@@ -223,6 +253,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn secrets_and_hidden_files_are_not_served() {
+        let root = Path::new("/srv/site");
+        for bad in [
+            "/.env",
+            "/.git/config",
+            "/a/.htpasswd",
+            "/%2eenv",
+            "/pyn.yaml",
+            "/PYN.YML",
+            "/sub/pyn.yaml",
+            "/pyn.yaml.",
+            "/pyn.yaml%20",
+            "/a/.well-known/x",
+        ] {
+            assert_eq!(request_path(root, bad), None, "{} must be rejected", bad);
+        }
+        assert_eq!(
+            request_path(root, "/.well-known/acme-challenge/t"),
+            Some(root.join(".well-known").join("acme-challenge").join("t"))
+        );
+        assert!(request_path(root, "/assets/app.v1.js").is_some());
+
+        assert!(servable(root, &root.join("index.html")));
+        assert!(!servable(root, &root.join(".git").join("HEAD")), "a symlink resolving into .git");
+        assert!(!servable(root, &root.join("pyn.yaml")));
+        assert!(!servable(root, Path::new("/srv/other/index.html")));
+    }
+
     #[tokio::test]
     async fn serves_files_index_and_404() {
         let dir = std::env::temp_dir().join(format!("pyn_static_srv_{}", std::process::id()));
@@ -255,6 +314,10 @@ mod tests {
         assert!(get("GET /missing HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 404"));
         assert!(get("GET /%2e%2e/%2e%2e/etc/passwd HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 404"));
         assert!(get("POST / HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 405"));
+        std::fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(dir.join("pyn.yaml"), "cmd: x").unwrap();
+        assert!(get("GET /.env HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 404"));
+        assert!(get("GET /Pyn.Yaml HTTP/1.1\r\n\r\n").await.starts_with("HTTP/1.1 404"));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);

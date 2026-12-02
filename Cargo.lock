@@ -2939,6 +2939,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-service",
  "winresource",
 ]
 
@@ -2998,6 +2999,7 @@ dependencies = [
 name = "pyn-ipc"
 version = "1.0.0"
 dependencies = [
+ "libc",
  "pyn-core",
  "pyn-process",
  "serde",
@@ -3006,6 +3008,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

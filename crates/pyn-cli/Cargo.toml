@@ -24,5 +24,9 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 colored = "2"
 
+[target.'cfg(windows)'.dependencies]
+# Start the installed `pyn` service through the SCM instead of spawning an unsupervised daemon.
+windows-service = "0.7"
+
 [build-dependencies]
 winresource = "0.1"

@@ -6,6 +6,7 @@ pub mod logs;
 pub mod path;
 pub mod port;
 pub mod registry;
+pub mod root_owner;
 pub mod state;
 
 pub use auth::get_or_create_auth_token;

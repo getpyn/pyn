@@ -1,19 +1,20 @@
 use serde_json::json;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use pyn_process::Supervisor;
 
 /// Headers larger than this are rejected before authentication.
 const MAX_HEADER_SIZE: usize = 16 * 1024;
 const MAX_IPC_BODY_SIZE: usize = 1024 * 1024;
-/// A client must send its headers / body within these limits (protects against idle or slow clients).
-const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// A client must send its headers / body within these limits. The header limit is short because
+/// connection slots are taken before authentication: a slow client holds one for at most this long.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(3);
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Concurrent IPC connections; more wait in the accept queue.
 const MAX_CONNECTIONS: usize = 64;
@@ -27,9 +28,10 @@ pub struct IpcServer {
 impl IpcServer {
     /// Binds the IPC port. Fails when another daemon already owns it, before anything is started.
     pub async fn bind(host: &str, port: u16, auth_token: String, supervisor: Arc<Supervisor>) -> Result<Self, std::io::Error> {
-        let addr: SocketAddr = format!("{}:{}", host, port)
-            .parse()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let ip: IpAddr = host.trim().parse().map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid ipc_host '{}': {}", host, e))
+        })?;
+        let addr = SocketAddr::new(ip, port);
         let listener = TcpListener::bind(addr).await?;
         info!("IPC server listening on http://{}", addr);
         Ok(Self { listener, auth_token: Arc::new(auth_token), supervisor })
@@ -84,10 +86,14 @@ struct Request {
 async fn read_head(stream: &mut TcpStream, auth_token: &str) -> Result<Request, (u16, &'static str, String)> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
+    let mut scanned = 0usize;
     let header_end = loop {
-        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(pos) = find_header_end(&buffer, scanned) {
             break pos;
         }
+        // Only new bytes (plus a 3-byte overlap) are searched next time, so a client sending its
+        // headers one byte at a time can't make the scan quadratic.
+        scanned = buffer.len().saturating_sub(3);
         if buffer.len() > MAX_HEADER_SIZE {
             return Err((431, "Request Header Fields Too Large", "Headers too large".to_string()));
         }
@@ -123,6 +129,12 @@ async fn read_head(stream: &mut TcpStream, auth_token: &str) -> Result<Request, 
         content_length,
         body_prefix: buffer[header_end + 4..].to_vec(),
     })
+}
+
+/// Position of the blank line that ends the headers, searching from `from`.
+fn find_header_end(buffer: &[u8], from: usize) -> Option<usize> {
+    let from = from.min(buffer.len());
+    buffer[from..].windows(4).position(|w| w == b"\r\n\r\n").map(|pos| from + pos)
 }
 
 async fn read_body(stream: &mut TcpStream, request: &Request) -> Result<Vec<u8>, String> {
@@ -215,18 +227,17 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
 
             match supervisor.restart_project(project, force, image).await {
                 Ok(_) => {
+                    let mut response = json!({"status": "restarted", "project": project});
                     if let Some(new_img) = image {
-                        let save_path = pyn_core::get_pyn_projects_dir().join(format!("{}.yaml", project));
-                        if save_path.exists() {
-                            if let Ok(mut cfg) = pyn_core::load_single_project_file(&save_path) {
-                                cfg.image = Some(new_img.to_string());
-                                if let Ok(yaml) = serde_yaml::to_string(&cfg) {
-                                    let _ = tokio::fs::write(&save_path, yaml).await;
-                                }
-                            }
+                        if let Err(e) = persist_image(project, new_img).await {
+                            error!("[{}] Restarted with image '{}', but the stored config was not updated: {}", project, new_img, e);
+                            response["warning"] = json!(format!(
+                                "restarted with '{}', but the stored config was not updated ({}); the previous image returns after a daemon restart",
+                                new_img, e
+                            ));
                         }
                     }
-                    send_response(&mut stream, 200, "OK", json!({"status": "restarted", "project": project})).await
+                    send_response(&mut stream, 200, "OK", response).await
                 }
                 Err(e) => send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await,
             }
@@ -238,10 +249,17 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
                 return;
             }
             if let Some(mut info) = supervisor.get_project_info(project).await {
-                let reg = pyn_core::RegistryManager::new(None);
-                let cfg_path = reg.list().get(project).cloned().or_else(|| {
-                    let p = pyn_core::get_pyn_projects_dir().join(format!("{}.yaml", project));
-                    if p.exists() { Some(p) } else { None }
+                let name = project.to_string();
+                let cfg_path = tokio::task::spawn_blocking(move || {
+                    pyn_core::RegistryManager::new(None).list().get(&name).cloned().or_else(|| {
+                        let p = pyn_core::get_pyn_projects_dir().join(format!("{}.yaml", name));
+                        p.exists().then_some(p)
+                    })
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    warn!("Config path lookup failed: {}", e);
+                    None
                 });
                 info.config_path = cfg_path.map(|p| p.to_string_lossy().to_string());
                 send_response(&mut stream, 200, "OK", json!(info)).await
@@ -249,7 +267,7 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
                 send_response(&mut stream, 404, "Not Found", json!({"error": format!("Project '{}' not found", project)})).await
             }
         }
-        ("POST", "/add_project") => {
+        ("POST", "/add_project") | ("POST", "/create_project") => {
             match serde_json::from_value::<pyn_core::ProjectConfig>(body_json.clone()) {
                 Ok(cfg) => {
                     let name = cfg.name.clone();
@@ -257,32 +275,17 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
                         send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid config for '{}': {}", name, e)})).await;
                         return;
                     }
-                    match supervisor.add_project(cfg).await {
+                    let result = if path == "/create_project" {
+                        supervisor.create_project(cfg).await
+                    } else {
+                        supervisor.add_project(cfg).await
+                    };
+                    match result {
                         Ok(_) => send_response(&mut stream, 200, "OK", json!({"status": "added", "project": name})).await,
                         Err(e) => send_response(&mut stream, 400, "Bad Request", json!({"error": e})).await,
                     }
                 }
                 Err(e) => send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid config: {}", e)})).await,
-            }
-        }
-        ("POST", "/link") => {
-            let path_str = body_json["path"].as_str().unwrap_or("");
-            let path = std::path::Path::new(path_str);
-            match pyn_core::load_single_project_file(path) {
-                Ok(cfg) => {
-                    let name = cfg.name.clone();
-                    if !pyn_core::is_valid_project_name(&name) {
-                        send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", name)})).await;
-                        return;
-                    }
-                    let reg = pyn_core::RegistryManager::new(None);
-                    let _ = reg.register(&name, path);
-                    match supervisor.add_project(cfg).await {
-                        Ok(_) => send_response(&mut stream, 200, "OK", json!({"status": "linked", "project": name})).await,
-                        Err(e) => send_response(&mut stream, 500, "Internal Server Error", json!({"error": e})).await,
-                    }
-                }
-                Err(e) => send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Failed to read project config: {}", e)})).await,
             }
         }
         ("POST", "/unlink") => {
@@ -291,8 +294,18 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
                 send_response(&mut stream, 400, "Bad Request", json!({"error": format!("Invalid project name: '{}'", project)})).await;
                 return;
             }
-            let reg = pyn_core::RegistryManager::new(None);
-            let reg_removed = reg.unregister(project).unwrap_or(None).is_some();
+            let name = project.to_string();
+            let unregistered = tokio::task::spawn_blocking(move || pyn_core::RegistryManager::new(None).unregister(&name))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            let reg_removed = match unregistered {
+                Ok(removed) => removed.is_some(),
+                Err(e) => {
+                    warn!("[{}] Could not update the registry: {}", project, e);
+                    false
+                }
+            };
             let sup_result = supervisor.remove_project(project).await;
 
             if !reg_removed && sup_result.is_err() {
@@ -305,6 +318,24 @@ async fn handle_ipc_client(mut stream: TcpStream, supervisor: Arc<Supervisor>, a
             send_response(&mut stream, 404, "Not Found", json!({"error": "Endpoint not found"})).await;
         }
     }
+}
+
+/// Stores a new image in the project's PYN-managed YAML so a `restart --image` survives a daemon restart.
+/// Projects defined in the user's own files are not rewritten.
+async fn persist_image(project: &str, image: &str) -> Result<(), String> {
+    let (project, image) = (project.to_string(), image.to_string());
+    tokio::task::spawn_blocking(move || {
+        let save_path = pyn_core::get_pyn_projects_dir().join(format!("{}.yaml", project));
+        if !save_path.exists() {
+            return Ok(());
+        }
+        let mut cfg = pyn_core::load_single_project_file(&save_path).map_err(|e| e.to_string())?;
+        cfg.image = Some(image);
+        let yaml = serde_yaml::to_string(&cfg).map_err(|e| e.to_string())?;
+        std::fs::write(&save_path, yaml).map_err(|e| format!("{:?}: {}", save_path, e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn send_response(stream: &mut TcpStream, code: u16, status: &str, body: serde_json::Value) {
@@ -327,5 +358,15 @@ mod tests {
         assert!(!constant_time_eq("abcdef123456", "abcdef"));
         assert!(!constant_time_eq("", "abcdef"));
         assert!(constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn header_end_is_found_across_scan_boundaries() {
+        let buf = b"GET / HTTP/1.1\r\nA: b\r\n\r\nbody";
+        assert_eq!(find_header_end(buf, 0), Some(20));
+        // A scan resumed 3 bytes before the end of an earlier read still sees a split terminator.
+        assert_eq!(find_header_end(buf, 18), Some(20));
+        assert_eq!(find_header_end(buf, 21), None);
+        assert_eq!(find_header_end(b"", 5), None);
     }
 }

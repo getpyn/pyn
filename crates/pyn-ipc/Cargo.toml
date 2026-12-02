@@ -14,3 +14,17 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# IPC peer check: who owns the daemon's socket (TCP table, service PID, process token user).
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

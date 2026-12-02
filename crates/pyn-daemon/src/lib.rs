@@ -106,6 +106,13 @@ pub async fn run_daemon_inner(
 ) -> Result<(), anyhow::Error> {
     info!("Starting PYN daemon (pid {})...", std::process::id());
 
+    // A root folder controlled by an ordinary user decides what this (SYSTEM) daemon runs: refuse it before
+    // reading any config from it.
+    tokio::task::spawn_blocking(pyn_core::root_owner::check_system_root_owner)
+        .await
+        .map_err(|e| anyhow::anyhow!("Root folder check failed: {}", e))?
+        .map_err(|e| anyhow::anyhow!("Refusing to start: {}", e))?;
+
     #[cfg(unix)]
     {
         pyn_process::unix_proc::raise_nofile_limit();
