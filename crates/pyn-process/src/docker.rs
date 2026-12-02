@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::time::{Duration, SystemTime};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant, SystemTime};
 use bollard::errors::Error as DockerError;
 use bollard::models::{ContainerCreateBody, HostConfig, HostConfigLogConfig, PortBinding};
 use bollard::query_parameters::{
@@ -19,6 +19,15 @@ use crate::runner::next_instance_id;
 /// Label on every container PYN creates, so leftovers from a crashed daemon can be found and removed.
 pub const MANAGED_LABEL: &str = "pyn.managed";
 const PROJECT_LABEL: &str = "pyn.project";
+/// Which daemon created the container (see `daemon_instance_id`). Several daemons can share one Docker
+/// engine (a test daemon with its own PYN_ROOT, WSL next to Windows, system and user mode on Linux);
+/// startup cleanup must only ever touch its own leftovers.
+const INSTANCE_LABEL: &str = "pyn.instance";
+/// Consecutive failed log-stream attaches before PYN stops following a container's output.
+const MAX_LOG_REATTACH: u32 = 10;
+/// A log stream that stayed attached this long counts as healthy (resets the failure count), even
+/// when the app printed nothing meanwhile.
+const LOG_STREAM_HEALTHY_AFTER: Duration = Duration::from_secs(30);
 /// An image pull may not block a start/restart longer than this.
 const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Every Docker API call that is not a pull or a long-poll wait is bounded by this.
@@ -99,12 +108,43 @@ fn remove_in_background(container_id: String) {
     }
 }
 
+/// Stable id of this daemon: a hash of its root folder, so it survives daemon restarts.
+fn daemon_instance_id() -> String {
+    instance_id_for(&pyn_core::get_pyn_root())
+}
+
+fn instance_id_for(root: &std::path::Path) -> String {
+    let root = pyn_core::simplify_path(root).to_string_lossy().to_string();
+    // Windows paths are case-insensitive; the same root must always give the same id.
+    let root = if cfg!(windows) { root.to_lowercase() } else { root };
+    format!("{:016x}", fnv1a(root.as_bytes()))
+}
+
+/// FNV-1a: tiny and stable across Rust versions (unlike `DefaultHasher`), which matters for an id
+/// stored on containers.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &b| (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// Whether a PYN container found at startup is a leftover this daemon may remove: it belongs to one of
+/// `allowed_projects` and was created by this daemon. Containers from before the instance label existed
+/// are matched by project name only.
+fn is_own_leftover(labels: &HashMap<String, String>, instance: &str, allowed_projects: &HashSet<String>) -> bool {
+    let Some(project) = labels.get(PROJECT_LABEL) else { return false };
+    if !allowed_projects.contains(project) {
+        return false;
+    }
+    labels.get(INSTANCE_LABEL).is_none_or(|owner| owner == instance)
+}
+
 fn memory_mb_from_stats(mem: &bollard::models::ContainerMemoryStats) -> Option<f64> {
     let usage = mem.usage?;
+    // Same page-cache deduction as `docker stats`: cgroup v1 reports `total_inactive_file`, v2
+    // `inactive_file`. `cache` (older engines) also counts active file pages, so it is the last resort.
     let cache = mem
         .stats
         .as_ref()
-        .and_then(|s| s.get("inactive_file").or_else(|| s.get("cache")))
+        .and_then(|s| s.get("total_inactive_file").or_else(|| s.get("inactive_file")).or_else(|| s.get("cache")))
         .copied()
         .unwrap_or(0);
     let used_bytes = usage.saturating_sub(cache);
@@ -152,19 +192,36 @@ async fn wait_for_container_exit(container_id: &str) {
     }
 }
 
-/// Removes every container PYN created (label `pyn.managed=true`). Called at daemon start, when no
-/// container is managed yet, so anything found is a leftover from a previous run.
-pub async fn cleanup_orphan_containers() {
+/// Removes this daemon's leftover containers of `allowed_projects` (the projects whose
+/// `kill_orphans_on_start` is on). Called at daemon start, when no container is managed yet, so a
+/// match is a leftover from a previous run. Containers of other daemons on the same engine, and of
+/// projects that opted out, are never touched.
+pub async fn cleanup_orphan_containers(allowed_projects: &HashSet<String>) {
+    if allowed_projects.is_empty() {
+        return;
+    }
     let Ok(d) = docker().await else { return };
     let filters = HashMap::from([("label".to_string(), vec![format!("{}=true", MANAGED_LABEL)])]);
     let opts = ListContainersOptionsBuilder::new().all(true).filters(&filters).build();
     let containers = match tokio::time::timeout(API_TIMEOUT, d.list_containers(Some(opts))).await {
         Ok(Ok(list)) => list,
-        _ => return,
+        Ok(Err(e)) => {
+            warn!("Could not list leftover containers: {}", e);
+            return;
+        }
+        Err(_) => {
+            warn!("Listing leftover containers timed out");
+            return;
+        }
     };
+    let instance = daemon_instance_id();
     for container in containers {
         let Some(id) = container.id else { continue };
-        let project = container.labels.as_ref().and_then(|l| l.get(PROJECT_LABEL).cloned()).unwrap_or_default();
+        let labels = container.labels.unwrap_or_default();
+        if !is_own_leftover(&labels, &instance, allowed_projects) {
+            continue;
+        }
+        let project = labels.get(PROJECT_LABEL).cloned().unwrap_or_default();
         warn!("Removing leftover container {} (project '{}') from a previous daemon run", id, project);
         let rm = RemoveContainerOptionsBuilder::new().force(true).build();
         let _ = tokio::time::timeout(API_TIMEOUT, d.remove_container(&id, Some(rm))).await;
@@ -257,7 +314,7 @@ impl RunningContainer {
             config.name, container_name, image, internal_port, container_port
         );
 
-        let mut env = config.resolved_env();
+        let mut env = crate::runner::resolved_env(config).await?;
         env.insert("PORT".to_string(), container_port.to_string());
 
         let memory_limit = config
@@ -268,31 +325,9 @@ impl RunningContainer {
         info!("[{}] Container started (ID: {})", config.name, container_id);
         log.lock().await.note(&format!("container {} started from {}", container_id, image)).await;
 
-        // Stream container output into the project log so `pyn logs` works live.
-        let log_task = {
-            let cid = container_id.clone();
-            let log = log.clone();
-            Some(tokio::spawn(async move {
-                let opts = LogsOptionsBuilder::new().follow(true).stdout(true).stderr(true).build();
-                let mut stream = d.logs(&cid, Some(opts));
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(output) => {
-                            let mut log = log.lock().await;
-                            if let Err(e) = log.write(output.as_ref()).await {
-                                debug!("Container log write failed: {}", e);
-                            }
-                        }
-                        Err(e) => {
-                            debug!("Container log stream for {} ended: {}", cid, e);
-                            break;
-                        }
-                    }
-                }
-            }))
-        };
-
         let (exit_tx, exit_rx) = watch::channel(false);
+        // Stream container output into the project log so `pyn logs` works live.
+        let log_task = Some(tokio::spawn(follow_logs(d, container_id.clone(), config.name.clone(), log.clone(), exit_rx.clone())));
         {
             let cid = container_id.clone();
             let name = config.name.clone();
@@ -345,7 +380,7 @@ impl RunningContainer {
         match docker().await {
             Ok(d) => {
                 let stop_opts = StopContainerOptionsBuilder::new().t(stop_timeout.min(i32::MAX as u64) as i32).build();
-                let stop_budget = Duration::from_secs(stop_timeout) + API_TIMEOUT;
+                let stop_budget = Duration::from_secs(stop_timeout).saturating_add(API_TIMEOUT);
                 if let Err(e) = tokio::time::timeout(stop_budget, d.stop_container(&self.container_id, Some(stop_opts))).await {
                     warn!("[{}] docker stop timed out ({}); killing", self.name, e);
                     let _ = tokio::time::timeout(API_TIMEOUT, d.kill_container(&self.container_id, None::<KillContainerOptions>)).await;
@@ -364,6 +399,63 @@ impl RunningContainer {
             handle.abort();
         }
     }
+}
+
+/// Copies the container's output into the project log until the container is gone. A broken stream
+/// (engine hiccup, Docker restart with live-restore) is re-attached from the time it broke, so output
+/// keeps flowing; after `MAX_LOG_REATTACH` failures in a row PYN gives up and says so.
+async fn follow_logs(d: &'static Docker, cid: String, project: String, log: SharedLog, mut exit_rx: watch::Receiver<bool>) {
+    let mut since: Option<i32> = None;
+    let mut failures = 0u32;
+    loop {
+        let mut builder = LogsOptionsBuilder::new().follow(true).stdout(true).stderr(true);
+        if let Some(since) = since {
+            builder = builder.since(since);
+        }
+        let attached_at = Instant::now();
+        let mut stream = d.logs(&cid, Some(builder.build()));
+        let mut received = false;
+        let error = loop {
+            match stream.next().await {
+                Some(Ok(output)) => {
+                    received = true;
+                    let mut log = log.lock().await;
+                    if let Err(e) = log.write(output.as_ref()).await {
+                        debug!("Container log write failed: {}", e);
+                    }
+                }
+                Some(Err(e)) => break Some(e),
+                None => break None,
+            }
+        };
+        if *exit_rx.borrow() {
+            return;
+        }
+        if received || attached_at.elapsed() >= LOG_STREAM_HEALTHY_AFTER {
+            failures = 0;
+        }
+        failures += 1;
+        if failures > MAX_LOG_REATTACH {
+            warn!("[{}] Gave up following the output of container {} after {} failed attempts", project, cid, MAX_LOG_REATTACH);
+            return;
+        }
+        match error {
+            Some(e) => warn!("[{}] Output stream of container {} failed: {}; re-attaching", project, cid, e),
+            // A stopping container also ends its stream; the exit watcher settles which one it was.
+            None => debug!("[{}] Output stream of container {} ended", project, cid),
+        }
+        since = Some(unix_now_secs());
+        let backoff = Duration::from_secs(1u64 << failures.min(5)).min(Duration::from_secs(30));
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = exit_rx.wait_for(|exited| *exited) => return,
+        }
+    }
+}
+
+fn unix_now_secs() -> i32 {
+    let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    i32::try_from(secs).unwrap_or(i32::MAX)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -393,12 +485,15 @@ async fn create_and_start(
         labels: Some(HashMap::from([
             (MANAGED_LABEL.to_string(), "true".to_string()),
             (PROJECT_LABEL.to_string(), config.name.clone()),
+            (INSTANCE_LABEL.to_string(), daemon_instance_id()),
         ])),
         host_config: Some(HostConfig {
             port_bindings,
             // tini as PID 1 inside the container: reaps zombies and forwards signals.
             init: Some(true),
             memory: memory_limit,
+            // Without this, Docker allows the same amount again as swap: the limit would not be a hard cap.
+            memory_swap: memory_limit,
             // Docker's own log copy must not grow without bound (PYN keeps the real log).
             log_config: Some(HostConfigLogConfig {
                 typ: Some("json-file".to_string()),
@@ -504,6 +599,40 @@ mod tests {
 
         let mem_empty = ContainerMemoryStats::default();
         assert_eq!(memory_mb_from_stats(&mem_empty), None);
+    }
+
+    #[test]
+    fn cgroup_v1_uses_total_inactive_file() {
+        let stats = HashMap::from([
+            ("total_inactive_file".to_string(), 20 * 1024 * 1024),
+            ("cache".to_string(), 45 * 1024 * 1024),
+        ]);
+        let mem = ContainerMemoryStats { usage: Some(50 * 1024 * 1024), stats: Some(stats), ..Default::default() };
+        assert_eq!(memory_mb_from_stats(&mem), Some(30.0));
+    }
+
+    fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn cleanup_only_touches_this_daemons_allowed_projects() {
+        let allowed: HashSet<String> = ["api".to_string()].into();
+        let me = "aaaa";
+        assert!(is_own_leftover(&labels(&[(PROJECT_LABEL, "api"), (INSTANCE_LABEL, me)]), me, &allowed));
+        assert!(!is_own_leftover(&labels(&[(PROJECT_LABEL, "api"), (INSTANCE_LABEL, "bbbb")]), me, &allowed), "another daemon's container");
+        assert!(!is_own_leftover(&labels(&[(PROJECT_LABEL, "db"), (INSTANCE_LABEL, me)]), me, &allowed), "kill_orphans_on_start: false");
+        assert!(is_own_leftover(&labels(&[(PROJECT_LABEL, "api")]), me, &allowed), "created before the instance label");
+        assert!(!is_own_leftover(&labels(&[(INSTANCE_LABEL, me)]), me, &allowed), "no project label");
+    }
+
+    #[test]
+    fn daemon_instance_id_is_stable_per_root() {
+        let root = std::env::temp_dir().join("pyn-instance-a");
+        assert_eq!(instance_id_for(&root), instance_id_for(&root));
+        assert_eq!(instance_id_for(&root).len(), 16);
+        assert_ne!(instance_id_for(&root), instance_id_for(&std::env::temp_dir().join("pyn-instance-b")));
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
     }
 
     #[test]

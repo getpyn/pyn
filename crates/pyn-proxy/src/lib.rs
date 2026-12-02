@@ -1,12 +1,12 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -18,10 +18,15 @@ const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// (MAX_CONNECTIONS) at ~128 MiB of buffers instead of ~256 MiB.
 const COPY_BUFFER_SIZE: usize = 8 * 1024;
 const LISTENER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A full proxy reports dropped connections at most this often instead of once per connection.
+const LIMIT_WARNING_INTERVAL: Duration = Duration::from_secs(10);
+/// Remembered loopback families are forgotten past this many backend ports (ports rotate round-robin).
+const MAX_REMEMBERED_FAMILIES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct ProxySettings {
-    /// Address the public ports listen on ("0.0.0.0" = all interfaces, "127.0.0.1" behind nginx).
+    /// Address the public ports listen on: an IP literal ("0.0.0.0" = all IPv4 interfaces, "127.0.0.1"
+    /// behind nginx, "::" for IPv6; brackets are accepted).
     pub bind_host: String,
     /// Connections idle in both directions for this long are closed (frees sockets held by dead clients).
     pub idle_timeout: Duration,
@@ -33,20 +38,83 @@ impl Default for ProxySettings {
     }
 }
 
+/// The listen address for `bind_host` and `port`. Built from the parsed IP, not a `host:port`
+/// string: `format!("{}:{}")` of an IPv6 address does not parse.
+fn bind_addr(bind_host: &str, port: u16) -> Result<SocketAddr, std::io::Error> {
+    let host = bind_host.trim();
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let ip: IpAddr = host.parse().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("proxy bind address '{}' is not an IP address: {}", bind_host, e),
+        )
+    })?;
+    Ok(SocketAddr::new(ip, port))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Backend {
     port: u16,
     proxy_protocol: bool,
 }
 
-/// Open connections per backend port, so a drain can finish as soon as the old instance is idle.
-type ConnectionCounts = Arc<Mutex<HashMap<u16, Arc<AtomicUsize>>>>;
+/// Current backend and open connections per backend port. One lock covers both, so a connection is
+/// counted against its backend before a swap can be observed: once a drain sees zero connections on
+/// the old port, no connection can still be on its way there.
+#[derive(Default)]
+struct Routing {
+    backend: Option<u16>,
+    counts: HashMap<u16, Arc<AtomicUsize>>,
+}
+
+impl Routing {
+    /// Picks the backend for one new connection and counts it until the returned guard is dropped.
+    fn route(&mut self) -> Option<(u16, CountGuard)> {
+        let port = self.backend?;
+        // Forget counters of idle backends so the map doesn't grow with every port ever used.
+        self.counts.retain(|p, c| *p == port || c.load(Ordering::SeqCst) > 0);
+        let counter = Arc::clone(self.counts.entry(port).or_default());
+        counter.fetch_add(1, Ordering::SeqCst);
+        Some((port, CountGuard(counter)))
+    }
+
+    fn active(&self, port: u16) -> usize {
+        self.counts.get(&port).map(|c| c.load(Ordering::SeqCst)).unwrap_or(0)
+    }
+}
+
+type SharedRouting = Arc<Mutex<Routing>>;
+
+fn lock_routing(routing: &SharedRouting) -> MutexGuard<'_, Routing> {
+    routing.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Which loopback address answered for a backend port. An app bound only to `[::1]` would otherwise
+/// pay for a refused IPv4 connect on every connection (about 2 s on Windows, which retries the SYN).
+#[derive(Default)]
+struct LoopbackHints {
+    ipv6: Mutex<HashMap<u16, bool>>,
+}
+
+impl LoopbackHints {
+    fn prefers_ipv6(&self, port: u16) -> bool {
+        self.ipv6.lock().unwrap_or_else(|p| p.into_inner()).get(&port).copied().unwrap_or(false)
+    }
+
+    fn remember(&self, port: u16, ipv6: bool) {
+        let mut map = self.ipv6.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= MAX_REMEMBERED_FAMILIES && !map.contains_key(&port) {
+            map.clear();
+        }
+        map.insert(port, ipv6);
+    }
+}
 
 pub struct ProjectProxy {
     public_port: u16,
     proxy_protocol: bool,
-    target_tx: watch::Sender<Option<Backend>>,
-    connections: ConnectionCounts,
+    routing: SharedRouting,
+    hints: Arc<LoopbackHints>,
     cancel_token: CancellationToken,
     /// Accept loop; it owns the listener, so the port is free once this task has finished.
     accept_task: Mutex<Option<JoinHandle<()>>>,
@@ -54,34 +122,33 @@ pub struct ProjectProxy {
 
 impl ProjectProxy {
     pub async fn start(public_port: u16, proxy_protocol: bool, settings: &ProxySettings) -> Result<Self, std::io::Error> {
-        Self::start_with(public_port, proxy_protocol, settings, None, Arc::new(Mutex::new(HashMap::new()))).await
+        Self::start_with(public_port, proxy_protocol, settings, SharedRouting::default(), Arc::default()).await
     }
 
-    /// `initial_backend` and `connections` let a replacement listener keep routing to the current
-    /// instance and keep counting the connections the old listener accepted (so drains stay accurate).
+    /// `routing` and `hints` are shared with the listener being replaced, so the new one keeps routing to
+    /// the current instance and keeps counting the old listener's connections (drains stay accurate).
     async fn start_with(
         public_port: u16,
         proxy_protocol: bool,
         settings: &ProxySettings,
-        initial_backend: Option<u16>,
-        connections: ConnectionCounts,
+        routing: SharedRouting,
+        hints: Arc<LoopbackHints>,
     ) -> Result<Self, std::io::Error> {
-        let addr: SocketAddr = format!("{}:{}", settings.bind_host, public_port)
-            .parse()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let addr = bind_addr(&settings.bind_host, public_port)?;
         let listener = TcpListener::bind(addr).await?;
         info!("Proxy listening on {}", addr);
 
-        let initial = initial_backend.map(|port| Backend { port, proxy_protocol });
-        let (target_tx, target_rx) = watch::channel(initial);
         let cancel_token = CancellationToken::new();
         let loop_cancel = cancel_token.clone();
-        let loop_connections = Arc::clone(&connections);
+        let loop_routing = Arc::clone(&routing);
+        let loop_hints = Arc::clone(&hints);
         let idle_timeout = settings.idle_timeout;
 
         let accept_task = tokio::spawn(async move {
             let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
             let mut error_backoff = Duration::from_millis(50);
+            let mut limit_warned_at: Option<Instant> = None;
+            let mut dropped_at_limit: u64 = 0;
             loop {
                 let accepted = tokio::select! {
                     _ = loop_cancel.cancelled() => break,
@@ -104,20 +171,28 @@ impl ProjectProxy {
                     }
                 };
 
-                let Some(backend) = *target_rx.borrow() else {
+                let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
+                    dropped_at_limit += 1;
+                    if limit_warned_at.is_none_or(|t| t.elapsed() >= LIMIT_WARNING_INTERVAL) {
+                        warn!(
+                            "Proxy on port {} is at its limit of {} connections; dropped {} new connection(s)",
+                            public_port, MAX_CONNECTIONS, dropped_at_limit
+                        );
+                        limit_warned_at = Some(Instant::now());
+                        dropped_at_limit = 0;
+                    }
+                    continue;
+                };
+                let Some((backend_port, guard)) = lock_routing(&loop_routing).route() else {
                     debug!("Connection on port {} rejected: no active backend", public_port);
                     continue;
                 };
-                let Ok(permit) = Arc::clone(&limit).try_acquire_owned() else {
-                    warn!("Proxy on port {} reached {} connections, dropping a new one", public_port, MAX_CONNECTIONS);
-                    continue;
-                };
-                let counter = counter_for(&loop_connections, backend.port);
-                counter.fetch_add(1, Ordering::SeqCst);
+                let backend = Backend { port: backend_port, proxy_protocol };
+                let hints = Arc::clone(&loop_hints);
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _guard = CountGuard(counter);
-                    if let Err(e) = handle_connection(client, client_addr, public_port, backend, idle_timeout).await {
+                    let _guard = guard;
+                    if let Err(e) = handle_connection(client, client_addr, public_port, backend, idle_timeout, &hints).await {
                         debug!("Proxy connection {} -> :{} failed: {}", client_addr, backend.port, e);
                     }
                 });
@@ -128,31 +203,25 @@ impl ProjectProxy {
         Ok(Self {
             public_port,
             proxy_protocol,
-            target_tx,
-            connections,
+            routing,
+            hints,
             cancel_token,
             accept_task: Mutex::new(Some(accept_task)),
         })
     }
 
     fn current_backend_port(&self) -> Option<u16> {
-        self.target_tx.borrow().map(|b| b.port)
+        lock_routing(&self.routing).backend
     }
 
     /// Routes all new connections to `port` (or rejects them with `None`). Open connections keep their backend.
     pub fn swap_target(&self, port: Option<u16>) {
         info!("Proxy on public port {}: backend is now {:?}", self.public_port, port);
-        let backend = port.map(|p| Backend { port: p, proxy_protocol: self.proxy_protocol });
-        let _ = self.target_tx.send(backend);
+        lock_routing(&self.routing).backend = port;
     }
 
     pub fn active_connections(&self, port: u16) -> usize {
-        self.connections
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&port)
-            .map(|c| c.load(Ordering::SeqCst))
-            .unwrap_or(0)
+        lock_routing(&self.routing).active(port)
     }
 
     pub fn stop(&self) {
@@ -178,13 +247,6 @@ impl Drop for ProjectProxy {
     }
 }
 
-fn counter_for(connections: &ConnectionCounts, port: u16) -> Arc<AtomicUsize> {
-    let mut map = connections.lock().unwrap_or_else(|p| p.into_inner());
-    // Forget counters of idle backends so the map doesn't grow with every port ever used.
-    map.retain(|p, c| *p == port || c.load(Ordering::SeqCst) > 0);
-    Arc::clone(map.entry(port).or_default())
-}
-
 struct CountGuard(Arc<AtomicUsize>);
 
 impl Drop for CountGuard {
@@ -199,8 +261,9 @@ async fn handle_connection(
     public_port: u16,
     backend: Backend,
     idle_timeout: Duration,
+    hints: &LoopbackHints,
 ) -> std::io::Result<()> {
-    let mut server = tokio::time::timeout(BACKEND_CONNECT_TIMEOUT, connect_backend(backend.port))
+    let mut server = tokio::time::timeout(BACKEND_CONNECT_TIMEOUT, connect_backend(backend.port, hints))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "backend connect timed out"))??;
     let _ = client.set_nodelay(true);
@@ -215,14 +278,22 @@ async fn handle_connection(
     Ok(())
 }
 
-/// The app on 127.0.0.1, or on [::1] when it listens only on the IPv6 loopback
-/// (e.g. Node 17+ bound to "localhost"). Returns the IPv4 error if both fail.
-async fn connect_backend(port: u16) -> std::io::Result<TcpStream> {
-    match TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port))).await {
+/// The app on 127.0.0.1, or on [::1] when it listens only on the IPv6 loopback (e.g. Node 17+ bound
+/// to "localhost"). The family that answered for this port before is tried first. Returns the first
+/// attempt's error if both fail.
+async fn connect_backend(port: u16, hints: &LoopbackHints) -> std::io::Result<TcpStream> {
+    let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let (first, second) = if hints.prefers_ipv6(port) { (v6, v4) } else { (v4, v6) };
+    match TcpStream::connect(first).await {
         Ok(stream) => Ok(stream),
-        Err(v4_error) => TcpStream::connect(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)))
-            .await
-            .map_err(|_| v4_error),
+        Err(first_error) => match TcpStream::connect(second).await {
+            Ok(stream) => {
+                hints.remember(port, second.is_ipv6());
+                Ok(stream)
+            }
+            Err(_) => Err(first_error),
+        },
     }
 }
 
@@ -312,14 +383,19 @@ impl ProxyManager {
             return Ok(());
         }
 
-        let backend = existing.current_backend_port();
-        let connections = Arc::clone(&existing.connections);
         if existing.public_port == public_port {
             // Same port, new protocol: the old listener must be gone before the port can be bound again.
             existing.close().await;
         }
         // A different port is bound before the old listener closes, so a failed bind leaves the project as it was.
-        let replacement = ProjectProxy::start_with(public_port, proxy_protocol, &self.settings, backend, connections).await;
+        let replacement = ProjectProxy::start_with(
+            public_port,
+            proxy_protocol,
+            &self.settings,
+            Arc::clone(&existing.routing),
+            Arc::clone(&existing.hints),
+        )
+        .await;
         let proxy = match replacement {
             Ok(proxy) => Arc::new(proxy),
             Err(e) => {
@@ -343,18 +419,24 @@ impl ProxyManager {
         }
     }
 
+    /// The backend new connections of the project go to, if it has a public port.
+    pub fn current_backend(&self, project_name: &str) -> Option<u16> {
+        self.get(project_name).and_then(|p| p.current_backend_port())
+    }
+
     pub fn active_connections(&self, project_name: &str, port: u16) -> usize {
         self.get(project_name).map(|p| p.active_connections(port)).unwrap_or(0)
     }
 
     /// Waits until no client connection uses `port` any more, or `timeout` passes. Returns true when drained.
     pub async fn wait_drained(&self, project_name: &str, port: u16, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        // An absurd drain_timeout must not panic on Instant overflow; it just never expires.
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             if self.active_connections(project_name, port) == 0 {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 return false;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -385,6 +467,47 @@ mod tests {
         assert_eq!(proxy_v1_header(s, d), "PROXY TCP4 203.0.113.7 10.0.0.2 51234 443\r\n");
     }
 
+    #[test]
+    fn bind_address_accepts_ipv4_and_ipv6_literals() {
+        assert_eq!(bind_addr("0.0.0.0", 3000).unwrap(), "0.0.0.0:3000".parse::<SocketAddr>().unwrap());
+        assert_eq!(bind_addr("::", 3000).unwrap(), "[::]:3000".parse::<SocketAddr>().unwrap());
+        assert_eq!(bind_addr("[::1]", 3000).unwrap(), "[::1]:3000".parse::<SocketAddr>().unwrap());
+        assert_eq!(bind_addr(" 127.0.0.1 ", 80).unwrap().port(), 80);
+        assert_eq!(bind_addr("localhost", 3000).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn routing_counts_against_the_backend_seen_under_the_same_lock() {
+        let routing = SharedRouting::default();
+        assert!(lock_routing(&routing).route().is_none(), "no backend: connection rejected");
+        lock_routing(&routing).backend = Some(19001);
+        let (port, guard) = lock_routing(&routing).route().unwrap();
+        assert_eq!(port, 19001);
+        lock_routing(&routing).backend = Some(19002);
+        // The swap happened after routing: the old backend still counts the connection.
+        assert_eq!(lock_routing(&routing).active(19001), 1);
+        drop(guard);
+        assert_eq!(lock_routing(&routing).active(19001), 0);
+    }
+
+    #[test]
+    fn loopback_hints_are_remembered_and_bounded() {
+        let hints = LoopbackHints::default();
+        assert!(!hints.prefers_ipv6(1));
+        hints.remember(1, true);
+        assert!(hints.prefers_ipv6(1));
+        for port in 2..=(MAX_REMEMBERED_FAMILIES as u16 + 2) {
+            hints.remember(port, true);
+        }
+        assert!(hints.ipv6.lock().unwrap().len() <= MAX_REMEMBERED_FAMILIES);
+    }
+
+    #[tokio::test]
+    async fn huge_drain_timeout_does_not_overflow() {
+        let manager = ProxyManager::default();
+        assert!(manager.wait_drained("none", 1, Duration::MAX).await);
+    }
+
     #[tokio::test]
     async fn forwards_counts_and_drains() {
         // Echo backend.
@@ -407,6 +530,7 @@ mod tests {
         let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) });
         manager.ensure_proxy("app", public_port, false).await.unwrap();
         manager.swap_target("app", Some(backend_port)).await;
+        assert_eq!(manager.current_backend("app"), Some(backend_port));
 
         let mut client = TcpStream::connect(("127.0.0.1", public_port)).await.unwrap();
         client.write_all(b"ping").await.unwrap();
@@ -515,7 +639,21 @@ mod tests {
         manager.ensure_proxy("v6", public_port, false).await.unwrap();
         manager.swap_target("v6", Some(backend_port)).await;
         let _client = round_trip(public_port).await;
+        let hinted = manager.get("v6").unwrap().hints.prefers_ipv6(backend_port);
+        assert!(hinted, "the IPv6 loopback is tried first next time");
+        let _second = round_trip(public_port).await;
         manager.remove_proxy("v6").await;
+    }
+
+    #[tokio::test]
+    async fn binds_an_ipv6_address() {
+        if TcpListener::bind("[::1]:0").await.is_err() {
+            return; // host without IPv6
+        }
+        let manager = ProxyManager::new(ProxySettings { bind_host: "::1".into(), idle_timeout: Duration::from_secs(30) });
+        let port = free_port().await;
+        manager.ensure_proxy("v6bind", port, false).await.unwrap();
+        manager.remove_proxy("v6bind").await;
     }
 
     #[tokio::test]

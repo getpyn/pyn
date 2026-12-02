@@ -49,8 +49,48 @@ pub fn track_child(pid: u32) {
     owned().lock().unwrap_or_else(|p| p.into_inner()).insert(pid);
 }
 
+/// Spawns `command` and marks its PID as owned in one step. The tracking lock is held across the spawn:
+/// a child that dies instantly (e.g. command not found) is a zombie the reaper could otherwise collect
+/// before it is tracked, and tokio would then lose its exit status.
+pub fn spawn_tracked(command: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    let mut owned = owned().lock().unwrap_or_else(|p| p.into_inner());
+    let child = command.spawn()?;
+    if let Some(pid) = child.id() {
+        owned.insert(pid);
+    }
+    Ok(child)
+}
+
 pub fn untrack_child(pid: u32) {
     owned().lock().unwrap_or_else(|p| p.into_inner()).remove(&pid);
+}
+
+/// Kills a hook's process group when the hook future is dropped before its own cleanup ran
+/// (shutdown, or a cancelled `pre_start`). `kill_on_drop` alone only reaches the direct `sh`.
+pub struct GroupKillGuard {
+    pgid: u32,
+    armed: bool,
+}
+
+impl GroupKillGuard {
+    pub fn new(pgid: u32) -> Self {
+        Self { pgid, armed: true }
+    }
+
+    /// The owner reaped the child and cleaned up itself: signalling the group afterwards could hit a
+    /// recycled process group id.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GroupKillGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            signal_group(self.pgid, Signal::SIGKILL);
+            untrack_child(self.pgid);
+        }
+    }
 }
 
 pub fn is_pid1() -> bool {
@@ -76,7 +116,9 @@ pub fn reap_foreign_zombies() {
             if state != Some("Z") || ppid != Some(me) {
                 continue;
             }
-            if owned().lock().unwrap_or_else(|p| p.into_inner()).contains(&pid) {
+            // Checked and reaped under the lock, so `spawn_tracked` can't register this PID in between.
+            let owned = owned().lock().unwrap_or_else(|p| p.into_inner());
+            if owned.contains(&pid) {
                 continue;
             }
             if waitpid(Pid::from_raw(pid as i32), Some(WaitPidFlag::WNOHANG)).is_ok() {

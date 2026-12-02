@@ -36,24 +36,34 @@ impl AlertSettings {
     fn leak_window_minutes(&self) -> u64 {
         self.leak_samples as u64 * LEAK_SAMPLE_INTERVAL.as_secs() / 60
     }
+
+    /// Growth right after a start (JVM heap sizing, caches and pools filling) is normal, so the leak
+    /// history only starts one full window after the instance started.
+    fn leak_warmup(&self) -> Duration {
+        LEAK_SAMPLE_INTERVAL * self.leak_samples as u32
+    }
 }
 
 /// Memory history of the current instance of one project.
 #[derive(Debug, Default)]
 pub struct MemoryTrend {
     instance_id: Option<u64>,
+    first_seen: Option<Instant>,
     samples: VecDeque<f64>,
     last_sample: Option<Instant>,
 }
 
 impl MemoryTrend {
-    /// Adds a sample when one is due. A new instance starts a fresh history.
-    pub fn record(&mut self, instance_id: u64, memory_mb: f64, now: Instant, capacity: usize) {
+    /// Adds a sample when one is due and the instance is past `warmup`. A new instance starts a fresh history.
+    pub fn record(&mut self, instance_id: u64, memory_mb: f64, now: Instant, capacity: usize, warmup: Duration) {
         if self.instance_id != Some(instance_id) {
-            *self = Self { instance_id: Some(instance_id), ..Self::default() };
+            *self = Self { instance_id: Some(instance_id), first_seen: Some(now), ..Self::default() };
+        }
+        if capacity == 0 || self.first_seen.is_some_and(|t| now.duration_since(t) < warmup) {
+            return;
         }
         let due = self.last_sample.is_none_or(|t| now.duration_since(t) >= LEAK_SAMPLE_INTERVAL);
-        if !due || capacity == 0 {
+        if !due {
             return;
         }
         self.last_sample = Some(now);
@@ -101,6 +111,10 @@ pub struct Sample {
     pub now: Instant,
 }
 
+/// Kinds of loggable alert, as bits: a kind that was not logged yet is logged at once.
+const KIND_HIGH_SHARE: u8 = 1;
+const KIND_LEAK: u8 = 2;
+
 /// Alert state of one project's current instance.
 #[derive(Debug, Default)]
 pub struct MemoryAlerts {
@@ -108,11 +122,13 @@ pub struct MemoryAlerts {
     /// Shown in `pyn list` / `pyn info` / the GUI while the instance runs.
     pub current: Option<String>,
     logged_at: Option<Instant>,
+    /// Loggable alert kinds active at the last log line.
+    logged_kinds: u8,
 }
 
 impl MemoryAlerts {
     /// Updates the alert for a new measurement. Returns the text to log, if it is due: when an alert
-    /// first appears, and then at most every `ALERT_LOG_INTERVAL` while it lasts.
+    /// kind first appears, and then at most every `ALERT_LOG_INTERVAL` while it lasts.
     ///
     /// `max_memory_mb`/`warning_threshold` are the project's own limit: such projects are already
     /// warned by the guardian, so their high-memory alert is only displayed here, not logged again.
@@ -126,6 +142,7 @@ impl MemoryAlerts {
         let Sample { instance_id, memory_mb, total_ram_mb, now } = sample;
         let mut shown = Vec::new();
         let mut loggable = Vec::new();
+        let mut kinds = 0u8;
 
         match max_memory_mb {
             Some(limit) if memory_mb >= limit * warning_threshold => {
@@ -141,13 +158,14 @@ impl MemoryAlerts {
                     );
                     loggable.push(text.clone());
                     shown.push(text);
+                    kinds |= KIND_HIGH_SHARE;
                 }
             }
             None => {}
         }
 
         if settings.leak_samples > 0 {
-            self.trend.record(instance_id, memory_mb, now, settings.leak_samples);
+            self.trend.record(instance_id, memory_mb, now, settings.leak_samples, settings.leak_warmup());
             if let Some((from, to)) = self.trend.steady_growth(settings.leak_samples) {
                 let text = format!(
                     "Memory keeps growing: {:.0} MB -> {:.0} MB over {} min (possible leak)",
@@ -157,21 +175,24 @@ impl MemoryAlerts {
                 );
                 loggable.push(text.clone());
                 shown.push(text);
+                kinds |= KIND_LEAK;
             }
         }
 
-        let was_alerting = self.current.is_some();
         self.current = (!shown.is_empty()).then(|| shown.join("; "));
-        if loggable.is_empty() {
-            if self.current.is_none() {
-                self.logged_at = None;
-            }
+        if kinds == 0 {
+            self.logged_kinds = 0;
+            self.logged_at = None;
             return None;
         }
-        let due = !was_alerting || self.logged_at.is_none_or(|t| now.duration_since(t) >= ALERT_LOG_INTERVAL);
+        let new_kind = kinds & !self.logged_kinds != 0;
+        let due = new_kind || self.logged_at.is_none_or(|t| now.duration_since(t) >= ALERT_LOG_INTERVAL);
         if !due {
+            // A kind that went away must count as new if it comes back.
+            self.logged_kinds &= kinds;
             return None;
         }
+        self.logged_kinds = kinds;
         self.logged_at = Some(now);
         Some(loggable.join("; "))
     }
@@ -180,6 +201,7 @@ impl MemoryAlerts {
     pub fn clear(&mut self) {
         self.current = None;
         self.logged_at = None;
+        self.logged_kinds = 0;
     }
 }
 
@@ -230,15 +252,67 @@ mod tests {
     fn trend_samples_every_interval_and_resets_for_a_new_instance() {
         let mut trend = MemoryTrend::default();
         let start = Instant::now();
-        trend.record(1, 100.0, start, 4);
-        trend.record(1, 999.0, start + Duration::from_secs(5), 4); // not due yet
+        trend.record(1, 100.0, start, 4, Duration::ZERO);
+        trend.record(1, 999.0, start + Duration::from_secs(5), 4, Duration::ZERO); // not due yet
         assert_eq!(trend.samples.len(), 1);
         for i in 1..6 {
-            trend.record(1, 100.0 + i as f64, start + LEAK_SAMPLE_INTERVAL * i, 4);
+            trend.record(1, 100.0 + i as f64, start + LEAK_SAMPLE_INTERVAL * i, 4, Duration::ZERO);
         }
         assert_eq!(trend.samples.len(), 4, "window is capped");
-        trend.record(2, 50.0, start + LEAK_SAMPLE_INTERVAL * 6, 4);
+        trend.record(2, 50.0, start + LEAK_SAMPLE_INTERVAL * 6, 4, Duration::ZERO);
         assert_eq!(trend.samples.iter().copied().collect::<Vec<_>>(), vec![50.0]);
+    }
+
+    #[test]
+    fn trend_ignores_the_warm_up() {
+        let mut trend = MemoryTrend::default();
+        let start = Instant::now();
+        let warmup = LEAK_SAMPLE_INTERVAL * 4;
+        for i in 0..4 {
+            trend.record(1, 100.0 + i as f64, start + LEAK_SAMPLE_INTERVAL * i, 4, warmup);
+        }
+        assert!(trend.samples.is_empty(), "samples during warm-up are not kept");
+        trend.record(1, 200.0, start + warmup, 4, warmup);
+        assert_eq!(trend.samples.len(), 1);
+    }
+
+    #[test]
+    fn growth_during_warm_up_is_not_a_leak() {
+        let quick = AlertSettings::new(0.0, 20); // 4 samples, 20 min warm-up
+        let start = Instant::now();
+        let mut alerts = MemoryAlerts::default();
+        // Fast growth for the first window, then flat.
+        for i in 0..8u32 {
+            let memory_mb = if i < 4 { 300.0 + 200.0 * f64::from(i) } else { 900.0 };
+            let logged = alerts.update(&quick, Sample { instance_id: 3, memory_mb, total_ram_mb: RAM_MB, now: start + LEAK_SAMPLE_INTERVAL * i }, None, 0.8);
+            assert_eq!(logged, None, "sample {}", i);
+        }
+    }
+
+    #[test]
+    fn a_new_alert_kind_is_logged_at_once() {
+        let quick = AlertSettings::new(25.0, 20);
+        let start = Instant::now();
+        let mut alerts = MemoryAlerts::default();
+        let mut leak_logged = false;
+        let mut previous_log: Option<u32> = None;
+        // Above 25% of RAM the whole time (logged every 30 min), then steady growth appears after the warm-up.
+        for i in 0..9u32 {
+            let memory_mb = 5_000.0 + if i >= 4 { 200.0 * f64::from(i) } else { 0.0 };
+            let logged = alerts.update(&quick, Sample { instance_id: 9, memory_mb, total_ram_mb: RAM_MB, now: start + LEAK_SAMPLE_INTERVAL * i }, None, 0.8);
+            if i == 0 {
+                assert!(logged.as_deref().unwrap().contains("High memory"));
+            }
+            if logged.as_deref().is_some_and(|l| l.contains("possible leak")) && !leak_logged {
+                leak_logged = true;
+                let since_previous = LEAK_SAMPLE_INTERVAL * (i - previous_log.unwrap());
+                assert!(since_previous < ALERT_LOG_INTERVAL, "not held back by the rate limit of the earlier alert");
+            }
+            if logged.is_some() {
+                previous_log = Some(i);
+            }
+        }
+        assert!(leak_logged);
     }
 
     #[test]
@@ -275,12 +349,15 @@ mod tests {
 
     #[test]
     fn leak_is_reported_after_a_full_window_of_growth() {
-        let quick = AlertSettings::new(0.0, 20); // 4 samples, default warning off
+        let quick = AlertSettings::new(0.0, 20); // 4 samples, 20 min warm-up, default warning off
         let start = Instant::now();
         let mut alerts = MemoryAlerts::default();
         let mut logged = None;
-        for i in 0..4u32 {
+        for i in 0..8u32 {
             logged = alerts.update(&quick, Sample { instance_id: 7, memory_mb: 300.0 + 100.0 * f64::from(i), total_ram_mb: RAM_MB, now: start + LEAK_SAMPLE_INTERVAL * i }, None, 0.8);
+            if i < 7 {
+                assert_eq!(logged, None, "no verdict before a full window after the warm-up (sample {})", i);
+            }
         }
         assert!(logged.unwrap().contains("possible leak"));
     }

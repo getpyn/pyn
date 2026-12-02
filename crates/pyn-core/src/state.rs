@@ -69,13 +69,19 @@ impl StateManager {
     }
 
     pub async fn update_runtime_info(&self, name: &str, record: RuntimeRecord) {
-        self.update(name, |entry| {
-            entry.pid = record.pid;
-            entry.pid_start_time = record.pid_start_time;
-            entry.internal_port = record.internal_port;
-            entry.container_id = record.container_id;
-        })
-        .await;
+        self.update(name, |entry| apply_record(entry, record)).await;
+    }
+
+    /// Like `update_runtime_info`, but never recreates a project that was removed meanwhile
+    /// (crash handling can finish after `remove_project`).
+    pub async fn update_runtime_info_if_present(&self, name: &str, record: RuntimeRecord) {
+        let mut state = self.state.lock().await;
+        let Some(entry) = state.get_mut(name) else { return };
+        let before = entry.clone();
+        apply_record(entry, record);
+        if *entry != before {
+            self.persist(&state).await;
+        }
     }
 
     pub async fn remove_project(&self, name: &str) {
@@ -112,6 +118,13 @@ impl StateManager {
             Err(e) => error!("State write task failed: {}", e),
         }
     }
+}
+
+fn apply_record(entry: &mut ProjectState, record: RuntimeRecord) {
+    entry.pid = record.pid;
+    entry.pid_start_time = record.pid_start_time;
+    entry.internal_port = record.internal_port;
+    entry.container_id = record.container_id;
 }
 
 fn load(path: &Path) -> HashMap<String, ProjectState> {
@@ -196,6 +209,20 @@ mod tests {
 
         reloaded.remove_project("app").await;
         assert_eq!(StateManager::new(Some(file.clone())).get_target_state("app").await, TargetState::Stopped);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn update_if_present_never_recreates_a_removed_project() {
+        let file = temp_state_file("if_present");
+        let manager = StateManager::new(Some(file.clone()));
+        let record = RuntimeRecord { pid: Some(7), ..RuntimeRecord::default() };
+        manager.update_runtime_info_if_present("gone", record.clone()).await;
+        assert!(manager.snapshot().await.is_empty());
+
+        manager.set_target_state("app", TargetState::Running).await;
+        manager.update_runtime_info_if_present("app", record).await;
+        assert_eq!(manager.snapshot().await.get("app").unwrap().pid, Some(7));
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 

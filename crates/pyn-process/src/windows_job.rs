@@ -6,7 +6,7 @@ pub mod job {
     use std::io;
     use std::os::windows::io::RawHandle;
     use std::sync::OnceLock;
-    use tracing::debug;
+    use tracing::{debug, warn};
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -69,8 +69,9 @@ pub mod job {
 
         /// Kills every process in the job (the whole tree of the instance).
         pub fn terminate(&self) {
-            unsafe {
-                TerminateJobObject(self.handle, 1);
+            if unsafe { TerminateJobObject(self.handle, 1) } == 0 {
+                // Callers then wait for the exit; without this the only trace is a later "still running".
+                warn!("TerminateJobObject failed: {}", io::Error::last_os_error());
             }
         }
 
@@ -92,8 +93,11 @@ pub mod job {
                         std::ptr::null_mut(),
                     )
                 };
-                let list = unsafe { &*(buffer.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
-                let assigned = list.NumberOfAssignedProcesses as usize;
+                // Everything is read through raw pointers derived from the whole buffer: the PID array
+                // runs past the struct's declared one-element `ProcessIdList`, which a reference to the
+                // struct would not cover.
+                let header = buffer.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
+                let assigned = unsafe { std::ptr::addr_of!((*header).NumberOfAssignedProcesses).read() } as usize;
                 if ok == 0 {
                     let err = io::Error::last_os_error();
                     if err.raw_os_error() == Some(ERROR_MORE_DATA as i32) && assigned > capacity {
@@ -102,12 +106,15 @@ pub mod job {
                     }
                     return Err(err);
                 }
-                let listed = list.NumberOfProcessIdsInList as usize;
+                let listed = unsafe { std::ptr::addr_of!((*header).NumberOfProcessIdsInList).read() } as usize;
                 if assigned > listed {
                     capacity = assigned + 16;
                     continue; // processes were added while we asked
                 }
-                let first = std::ptr::addr_of!(list.ProcessIdList) as *const usize;
+                let offset = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
+                let first = unsafe { buffer.as_ptr().cast::<u8>().add(offset) }.cast::<usize>();
+                // The kernel never reports more PIDs than the buffer holds.
+                let listed = listed.min(capacity);
                 let ids = unsafe { std::slice::from_raw_parts(first, listed) };
                 return Ok(ids.iter().map(|&pid| pid as u32).collect());
             }

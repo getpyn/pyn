@@ -191,7 +191,7 @@ impl Drop for RunningProcess {
 }
 
 /// The app environment; reading `env_file` is file I/O, so it runs on the blocking pool.
-async fn resolved_env(config: &ProjectConfig) -> std::io::Result<HashMap<String, String>> {
+pub(crate) async fn resolved_env(config: &ProjectConfig) -> std::io::Result<HashMap<String, String>> {
     if config.env_file.is_none() {
         return Ok(config.resolved_env());
     }
@@ -237,18 +237,17 @@ fn spawn_contained(
         // If the waiter task is ever dropped (runtime shutdown), the direct child is killed with it.
         .kill_on_drop(true);
 
-    let child = command.spawn()?;
-    let pid = child.id().ok_or_else(|| std::io::Error::other("spawned process has no pid"))?;
-
     #[cfg(unix)]
     {
-        crate::unix_proc::track_child(pid);
+        let child = crate::unix_proc::spawn_tracked(&mut command)?;
+        let pid = child.id().ok_or_else(|| std::io::Error::other("spawned process has no pid"))?;
         Ok(Contained { child, pid })
     }
 
     #[cfg(windows)]
     {
-        let mut child = child;
+        let mut child = command.spawn()?;
+        let pid = child.id().ok_or_else(|| std::io::Error::other("spawned process has no pid"))?;
         let contain = |child: &Child| -> std::io::Result<Arc<JobObject>> {
             let job = JobObject::new(max_job_bytes)?;
             let handle = child.raw_handle().ok_or_else(|| std::io::Error::other("no process handle"))?;
@@ -276,8 +275,12 @@ pub async fn run_hook(kind: &str, cmd: &str, config: &ProjectConfig, log: &Share
     let env = resolved_env(config).await.map_err(|e| format!("{} hook: {}", kind, e))?;
     let Contained { mut child, pid, #[cfg(windows)] job } =
         spawn_contained(cmd, &config.cwd, &env, None).map_err(|e| format!("{} hook could not start: {}", kind, e))?;
+    // If this future is dropped early (shutdown, cancelled pre_start), the hook's whole group still dies.
+    // On Windows, dropping `job` (KILL_ON_JOB_CLOSE) does the same.
+    #[cfg(unix)]
+    let mut group_guard = crate::unix_proc::GroupKillGuard::new(pid);
 
-    let out = child.stdout.take().map(|o| tokio::spawn(pyn_core::logs::pump(o, log.clone())));
+    let out =child.stdout.take().map(|o| tokio::spawn(pyn_core::logs::pump(o, log.clone())));
     let err = child.stderr.take().map(|e| tokio::spawn(pyn_core::logs::pump(e, log.clone())));
 
     let timeout = Duration::from_secs(config.hook_timeout.max(1));
@@ -294,6 +297,7 @@ pub async fn run_hook(kind: &str, cmd: &str, config: &ProjectConfig, log: &Share
         crate::unix_proc::signal_group(pid, nix::sys::signal::Signal::SIGKILL);
         let _ = child.wait().await;
         crate::unix_proc::untrack_child(pid);
+        group_guard.disarm();
     }
     #[cfg(windows)]
     {
