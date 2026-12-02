@@ -9,12 +9,14 @@
 # - Inside Docker, prefer Compose/Kubernetes to manage *containers*; PYN's Docker runtime needs the
 #   Docker socket, which is root-equivalent.
 
-FROM rust:1-slim-bookworm AS build
+# Base images are pinned by digest (tag kept for readability) and dependencies by Cargo.lock (--locked), so a
+# rebuild produces the same binary. Bump both deliberately.
+FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release -p pyn
+RUN cargo build --release --locked -p pyn
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tini ca-certificates \
     && rm -rf /var/lib/apt/lists/* \

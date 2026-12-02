@@ -76,8 +76,9 @@ Name: "{autodesktop}\PYN"; Filename: "{app}\{#MyGuiExeName}"; Components: full g
 ; 1. Register the Windows Service, or update an existing one in place. `create` fails harmlessly when it already
 ;    exists; `config` then always applies the current settings. Never delete + re-create: a service still open
 ;    somewhere (e.g. services.msc) stays "marked for deletion", the re-create fails and PYN is left without one.
-Filename: "{sys}\sc.exe"; Parameters: "create pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; StatusMsg: "Registering the PYN service..."; Flags: runhidden waituntilterminated
-Filename: "{sys}\sc.exe"; Parameters: "config pyn binPath= ""{app}\{#MyAppExeName} service"" start= auto DisplayName= ""PYN - Process You Need"""; StatusMsg: "Registering the PYN service..."; Flags: runhidden waituntilterminated
+;    The executable is quoted inside binPath (\"...\"), so a path with spaces can never be an unquoted service path.
+Filename: "{sys}\sc.exe"; Parameters: "create pyn binPath= ""\""{app}\{#MyAppExeName}\"" service"" start= auto DisplayName= ""PYN - Process You Need"""; StatusMsg: "Registering the PYN service..."; Flags: runhidden waituntilterminated
+Filename: "{sys}\sc.exe"; Parameters: "config pyn binPath= ""\""{app}\{#MyAppExeName}\"" service"" start= auto DisplayName= ""PYN - Process You Need"""; StatusMsg: "Registering the PYN service..."; Flags: runhidden waituntilterminated
 
 ; 2. Restart the service automatically if it crashes or exits with an error (5s, 30s, then every 60s; the counter
 ;    resets daily), then start it (it also starts on boot, with no terminal window).
@@ -97,6 +98,9 @@ Filename: "{app}\{#MyGuiExeName}"; Description: "Launch PYN Manager"; Flags: now
 ; Stop and remove the Windows Service before files get deleted
 Filename: "{sys}\net.exe"; Parameters: "stop pyn"; Flags: runhidden waituntilterminated; RunOnceId: "StopPynService"
 Filename: "{sys}\sc.exe"; Parameters: "delete pyn"; Flags: runhidden waituntilterminated; RunOnceId: "DeletePynService"
+; config.yaml is kept (like the data folder, so a reinstall keeps the projects); its grant for the group goes,
+; before the group is deleted, while the name still resolves.
+Filename: "{sys}\icacls.exe"; Parameters: """{app}\config.yaml"" /remove:g ""PYN Operators"""; Flags: runhidden waituntilterminated; RunOnceId: "RevokeOperatorsConfig"
 ; The group only exists for PYN.
 Filename: "{sys}\net.exe"; Parameters: "localgroup ""PYN Operators"" /delete"; Flags: runhidden waituntilterminated; RunOnceId: "DeleteOperatorsGroup"
 
@@ -128,6 +132,95 @@ function LockDownInstallDir(const Dir: string): Boolean;
 begin
   Result := RunHidden(ExpandConstant('{sys}\icacls.exe'),
     '"' + Dir + '" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX') = 0;
+end;
+
+function PowerShellExe: string;
+begin
+  Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+end;
+
+{ For a PowerShell single-quoted string. }
+function PsQuote(const S: string): string;
+begin
+  Result := S;
+  StringChangeEx(Result, '''', '''''', True);
+  Result := '''' + Result + '''';
+end;
+
+{ A folder's owner can always rewrite its permissions, and folders at the root of C: can be created by any
+  signed-in user. If someone other than SYSTEM, Administrators or TrustedInstaller owns the existing install
+  folder or a file PYN runs or reads from it (pyn.exe, config.yaml, docker.yaml), or a link was planted there
+  (a junction for logs or data redirects what the SYSTEM service writes), setup stops: that account could
+  already have changed what PYN runs as SYSTEM. Returns '' when the folder is safe, else the reason. }
+function CheckExistingInstallDir(const Dir: string): string;
+var
+  Script, ReportFile: string;
+  Report: AnsiString;
+  Code: Integer;
+begin
+  Result := '';
+  ReportFile := ExpandConstant('{tmp}\pyn-owner-check.txt');
+  DeleteFile(ReportFile);
+  Script :=
+    '$ErrorActionPreference = ''Stop''; $d = ' + PsQuote(Dir) + '; $out = ' + PsQuote(ReportFile) + '; ' +
+    '$t = @(''S-1-5-18'', ''S-1-5-32-544'', ''S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464''); ' +
+    '$bad = @(); ' +
+    '$items = @($d) + @(@(''pyn.exe'', ''pyn-gui.exe'', ''config.yaml'', ''docker.yaml'', ''docker-compose.yml'', ''docker-compose.yaml'') | ' +
+    'ForEach-Object { Join-Path $d $_ } | Where-Object { Test-Path -LiteralPath $_ }); ' +
+    'foreach ($i in $items) { $o = (Get-Acl -LiteralPath $i).GetOwner([Security.Principal.SecurityIdentifier]).Value; ' +
+    'if ($t -notcontains $o) { $bad += ($i + '' is owned by '' + $o) } }; ' +
+    'foreach ($p in @($d, (Join-Path $d ''logs''), (Join-Path $d ''data''))) { if (Test-Path -LiteralPath $p) { ' +
+    'Get-ChildItem -LiteralPath $p -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | ' +
+    'ForEach-Object { $bad += ($_.FullName + '' is a link'') } } }; ' +
+    'if ($bad.Count -gt 0) { Set-Content -LiteralPath $out -Value ($bad -join [Environment]::NewLine); exit 3 }; exit 0';
+  Code := RunHidden(PowerShellExe, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"');
+  if Code = 0 then
+    exit;
+  if (Code = 3) and LoadStringFromFile(ReportFile, Report) then
+    Result := 'Setup stopped: ' + Dir + ' already exists and is not controlled by Administrators only:' + #13#10 +
+      Trim(Report) + #13#10#13#10 +
+      'That account may already have changed what PYN would run as SYSTEM. Check the folder''s contents, ' +
+      'then delete it (or make Administrators its owner) and run setup again.'
+  else
+    Result := 'Setup stopped: could not verify who owns ' + Dir + ' (check exit code ' + IntToStr(Code) + '). ' +
+      'Make sure it is owned by Administrators, then run setup again.';
+end;
+
+{ Makes Administrators the owner of the install folder and of the files PYN runs or reads there, and drops every
+  explicit permission entry on them, so no earlier owner keeps the implicit right to change permissions. The
+  folder's whole permission list is replaced in one step (protected: SYSTEM and Administrators full, Users read
+  and execute), so it is never open to other users in between. The data folder is left alone: the daemon sets its
+  private permissions at every start (resetting it here would briefly let every user read the auth token). }
+function TakeOverFile(const Item: string): Boolean;
+var
+  Icacls: string;
+begin
+  Icacls := ExpandConstant('{sys}\icacls.exe');
+  Result := True;
+  if FileExists(Item) then
+    Result := (RunHidden(Icacls, '"' + Item + '" /setowner *S-1-5-32-544 /C') = 0) and
+      (RunHidden(Icacls, '"' + Item + '" /reset /C') = 0);
+end;
+
+function TakeOverInstallDir(const Dir: string): Boolean;
+var
+  Icacls, Item, Script: string;
+begin
+  Icacls := ExpandConstant('{sys}\icacls.exe');
+  Script :=
+    '$ErrorActionPreference = ''Stop''; $a = Get-Acl -LiteralPath ' + PsQuote(Dir) + '; ' +
+    '$a.SetSecurityDescriptorSddlForm(''D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'', ' +
+    '[Security.AccessControl.AccessControlSections]::Access); Set-Acl -LiteralPath ' + PsQuote(Dir) + ' -AclObject $a';
+  Result := (RunHidden(Icacls, '"' + Dir + '" /setowner *S-1-5-32-544 /C') = 0) and
+    (RunHidden(PowerShellExe, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"') = 0);
+  if not Result then
+    exit;
+  Result := TakeOverFile(AddBackslash(Dir) + 'pyn.exe') and TakeOverFile(AddBackslash(Dir) + 'pyn-gui.exe') and
+    TakeOverFile(AddBackslash(Dir) + 'config.yaml') and TakeOverFile(AddBackslash(Dir) + 'docker.yaml') and
+    TakeOverFile(AddBackslash(Dir) + 'docker-compose.yml') and TakeOverFile(AddBackslash(Dir) + 'docker-compose.yaml');
+  Item := AddBackslash(Dir) + 'logs';
+  if DirExists(Item) then
+    Result := Result and (RunHidden(Icacls, '"' + Item + '" /setowner *S-1-5-32-544 /T /C') = 0);
 end;
 
 { Windows can't replace a file a program is running from. Closes every PYN Manager (pyn-gui; closing one is
@@ -206,9 +299,21 @@ begin
 
   { Lock the folder before the files land in it, so they are never writable by other users, not even briefly. }
   ShowPrepareStep('Securing ' + AppDir + '...');
+  if DirExists(AppDir) then
+  begin
+    Result := CheckExistingInstallDir(AppDir);
+    if Result <> '' then
+      exit;
+  end;
   if not ForceDirectories(AppDir) then
   begin
     Result := 'Could not create ' + AppDir + '.';
+    exit;
+  end;
+  if not TakeOverInstallDir(AppDir) then
+  begin
+    Result := 'Could not make Administrators the owner of ' + AppDir + ' and its files (icacls failed). ' +
+      'Setup stopped so that PYN, which runs as SYSTEM, is never installed in a folder another account controls.';
     exit;
   end;
   if not LockDownInstallDir(AppDir) then

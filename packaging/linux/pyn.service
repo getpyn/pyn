@@ -16,17 +16,26 @@ RestartSec=5
 # On stop, SIGTERM goes to PYN only: it drains and stops every app itself (within shutdown_timeout,
 # default 90s). Anything still left in the service's cgroup after TimeoutStopSec is SIGKILLed by systemd,
 # so no app process can outlive the service.
+# TimeoutStopSec must stay above shutdown_timeout plus the time apps need after SIGTERM (stop_timeout):
+# raise it together with shutdown_timeout, or systemd kills apps in the middle of their drain.
 KillMode=mixed
-TimeoutStopSec=120
+TimeoutStopSec=180
 
 # Two sockets per proxied connection.
 LimitNOFILE=65536
 
-# /etc/pyn (config), /var/lib/pyn (data, 0700), /var/log/pyn (logs)
+# Files PYN creates (logs, state) are never world-readable: app output often contains secrets.
+# Apps inherit this umask too; set a different one in the app's own command if it needs other permissions.
+UMask=0027
+
+# /etc/pyn (config), /var/lib/pyn (data), /var/log/pyn (logs). systemd applies these modes at every start; the
+# daemon then re-applies its own (0700, or root:pyn 2770 for the data dir when the `pyn` operators group
+# exists), so the stricter value only holds until the daemon is up.
 ConfigurationDirectory=pyn
 StateDirectory=pyn
 StateDirectoryMode=0700
 LogsDirectory=pyn
+LogsDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target
