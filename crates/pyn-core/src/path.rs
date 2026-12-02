@@ -20,7 +20,10 @@ fn layout() -> &'static Layout {
     LAYOUT.get_or_init(|| {
         let layout = resolve_layout();
         let _ = std::fs::create_dir_all(&layout.config_root);
-        let _ = std::fs::create_dir_all(&layout.log_dir);
+        if std::fs::create_dir_all(&layout.log_dir).is_ok() {
+            // App output routinely contains connection strings and tokens: same audience as the data dir.
+            secure_private_dir(&layout.log_dir);
+        }
         if std::fs::create_dir_all(&layout.data_dir).is_ok() {
             // The data dir holds the IPC token, which grants full control of the daemon.
             secure_private_dir(&layout.data_dir);
@@ -106,9 +109,9 @@ pub fn unix_token_mode(has_operators_group: bool) -> u32 {
     }
 }
 
-/// Restricts the data directory: Windows protected DACL (SYSTEM, Administrators, PYN Operators); Unix owner-only
-/// or owner + `pyn` group. Only the directory's owner (the daemon / an administrator) can change it; for other
-/// callers, such as an operator's CLI, this quietly does nothing.
+/// Restricts the data and log directories: Windows protected DACL (SYSTEM, Administrators, PYN Operators); Unix
+/// owner-only or owner + `pyn` group. Only the directory's owner (the daemon / an administrator) can change it; for
+/// other callers, such as an operator's CLI, this quietly does nothing.
 pub fn secure_private_dir(dir: &Path) {
     #[cfg(unix)]
     unix_acl::protect_dir(dir);
@@ -174,15 +177,17 @@ mod windows_acl {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows_sys::core::PWSTR;
-    use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS, PSID};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_SUCCESS, HANDLE, PSID};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW,
         SDDL_REVISION_1, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        GetSecurityDescriptorDacl, LookupAccountNameW, SidTypeAlias, DACL_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SID_NAME_USE,
+        GetSecurityDescriptorDacl, GetTokenInformation, LookupAccountNameW, SidTypeAlias, TokenElevation,
+        DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SID_NAME_USE,
+        TOKEN_ELEVATION, TOKEN_QUERY,
     };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     use super::{data_dir_sddl, OPERATORS_GROUP_WINDOWS};
 
@@ -232,30 +237,59 @@ mod windows_acl {
         }
     }
 
+    /// True for an elevated administrator or SYSTEM (the service): for those, failing to set the ACL is a real
+    /// problem (the token or the logs would keep the readable permissions of `C:\`).
+    fn process_is_elevated() -> bool {
+        unsafe {
+            let mut token: HANDLE = 0;
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut returned = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                &mut elevation as *mut TOKEN_ELEVATION as *mut _,
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
+        }
+    }
+
     pub fn protect_dir(dir: &Path) {
         let sddl = data_dir_sddl(operators_group_sid().as_deref());
         unsafe {
             let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(&sddl).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
-                tracing::warn!("Could not build the security descriptor for {:?}", dir);
+                tracing::error!("Could not build the security descriptor for {:?} (error {})", dir, GetLastError());
                 return;
             }
             let mut present = 0;
             let mut defaulted = 0;
             let mut dacl = std::ptr::null_mut();
-            if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) != 0 && present != 0 {
-                let path: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-                // Also propagates the inheritable entries to existing files (e.g. an older auth.token).
-                let status = SetNamedSecurityInfoW(
-                    path.as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    dacl,
-                    std::ptr::null(),
-                );
-                if status != ERROR_SUCCESS {
+            if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 || present == 0 {
+                tracing::error!("Could not read the access list built for {:?} (error {})", dir, GetLastError());
+                LocalFree(sd as _);
+                return;
+            }
+            let path: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            // Also propagates the inheritable entries to existing files (e.g. an older auth.token).
+            let status = SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null(),
+            );
+            if status != ERROR_SUCCESS {
+                if process_is_elevated() {
+                    tracing::warn!("Could not restrict the permissions of {:?} (error {}); it may be readable by other users", dir, status);
+                } else {
                     // Expected when an operator's (non-administrator) CLI or GUI starts: only admins may change it.
                     tracing::debug!("Could not restrict ACL on {:?} (error {})", dir, status);
                 }

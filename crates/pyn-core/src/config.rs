@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use tracing::error;
+use tracing::{error, warn};
 
-use crate::path::get_default_log_dir;
+use crate::path::get_project_log_path;
 
 #[derive(Error, Debug)]
 pub enum ConfigError {
@@ -185,7 +186,7 @@ pub struct PynConfig {
     pub memory_leak_window_minutes: u64,
 }
 
-fn default_log_dir() -> PathBuf { get_default_log_dir() }
+fn default_log_dir() -> PathBuf { crate::path::get_default_log_dir() }
 fn default_ipc_host() -> String { "127.0.0.1".to_string() }
 fn default_ipc_port() -> u16 { 46800 }
 fn default_internal_start() -> u16 { 19000 }
@@ -230,10 +231,98 @@ impl PynConfig {
     }
 
     /// Normalises every project and drops the invalid ones, returning one message per dropped project.
-    /// One broken project never takes the others down with it. Projects that claim the same public
+    /// One broken project never takes the others down with it. Valid projects that claim the same public
     /// port are all dropped: there is no safe way to guess which one was meant.
     pub fn validate_and_normalize(&mut self) -> Vec<String> {
+        let mut problems = self.normalize_globals();
+        let warn = self.default_memory_warn_percent;
+        if !(0.0..=100.0).contains(&warn) {
+            problems.push(format!(
+                "default_memory_warn_percent {} must be between 0 and 100; using {}",
+                warn,
+                default_memory_warn_percent()
+            ));
+            self.default_memory_warn_percent = default_memory_warn_percent();
+        }
+        let reserved = self.reserved_ports();
+
+        let mut names: Vec<String> = self.projects.keys().cloned().collect();
+        names.sort();
+        let mut valid: Vec<ProjectConfig> = Vec::new();
+        for name in names {
+            let mut p_cfg = self.projects.remove(&name).expect("key from the map");
+            p_cfg.name = name.clone();
+            p_cfg.cwd = crate::path::simplify_path(Path::new(&p_cfg.cwd)).to_string_lossy().to_string();
+            if p_cfg.log_file.is_none() {
+                p_cfg.log_file = Some(self.log_dir.join(format!("{}.log", name)));
+            }
+            for clamped in p_cfg.clamp_limits() {
+                problems.push(format!("project '{}': {}", name, clamped));
+            }
+
+            // Windows file names ignore case, so `App` and `app` would share one project file and one log.
+            let result = match valid.iter().find(|v| v.name.eq_ignore_ascii_case(&name)) {
+                Some(first) => Err(format!("its name differs only in case from project '{}'", first.name)),
+                None => p_cfg.validate().and_then(|()| match p_cfg.public_port() {
+                    Some(port) => reserved.check_public_port(port),
+                    None => Ok(()),
+                }),
+            };
+            match result {
+                Ok(()) => valid.push(p_cfg),
+                Err(e) => problems.push(format!("project '{}' skipped: {}", name, e)),
+            }
+        }
+
+        // Counted only among valid projects: a broken project must not take a valid one on the same port down.
+        let mut port_owners: HashMap<u16, Vec<String>> = HashMap::new();
+        for p_cfg in &valid {
+            if let Some(port) = p_cfg.public_port() {
+                port_owners.entry(port).or_default().push(p_cfg.name.clone());
+            }
+        }
+        for p_cfg in valid {
+            match p_cfg.public_port().and_then(|port| port_owners.get(&port).filter(|o| o.len() > 1).map(|o| (port, o))) {
+                Some((port, owners)) => problems.push(format!(
+                    "project '{}' skipped: public port {} is claimed by several projects ({})",
+                    p_cfg.name,
+                    port,
+                    owners.join(", ")
+                )),
+                None => {
+                    self.projects.insert(p_cfg.name.clone(), p_cfg);
+                }
+            }
+        }
+        problems
+    }
+
+    /// Resets daemon-wide settings that can't work to their defaults, returning one message per change.
+    fn normalize_globals(&mut self) -> Vec<String> {
         let mut problems = Vec::new();
+        match self.ipc_host.trim().parse::<IpAddr>() {
+            Ok(ip) if ip.is_loopback() => self.ipc_host = ip.to_string(),
+            _ => {
+                // The IPC token travels in plain text; it must never leave the machine.
+                problems.push(format!("ipc_host '{}' must be a loopback address; using {}", self.ipc_host, default_ipc_host()));
+                self.ipc_host = default_ipc_host();
+            }
+        }
+        match self.proxy_bind_host.trim().parse::<IpAddr>() {
+            Ok(ip) => self.proxy_bind_host = ip.to_string(),
+            Err(_) => {
+                problems.push(format!(
+                    "proxy_bind_host '{}' must be an IP address; using {}",
+                    self.proxy_bind_host,
+                    default_proxy_bind_host()
+                ));
+                self.proxy_bind_host = default_proxy_bind_host();
+            }
+        }
+        if self.ipc_port == 0 {
+            problems.push(format!("ipc_port 0 is invalid; using {}", default_ipc_port()));
+            self.ipc_port = default_ipc_port();
+        }
         if self.internal_port_range_start == 0 || self.internal_port_range_start > self.internal_port_range_end {
             problems.push(format!(
                 "internal port range {}-{} is invalid; using {}-{}",
@@ -245,56 +334,23 @@ impl PynConfig {
             self.internal_port_range_start = default_internal_start();
             self.internal_port_range_end = default_internal_end();
         }
-        let warn = self.default_memory_warn_percent;
-        if !(0.0..=100.0).contains(&warn) {
+        if self.reserved_ports().in_internal_range(self.ipc_port) {
             problems.push(format!(
-                "default_memory_warn_percent {} must be between 0 and 100; using {}",
-                warn,
-                default_memory_warn_percent()
+                "ipc_port {} lies inside the internal port range {}-{}; using ipc_port {} and the range {}-{}",
+                self.ipc_port,
+                self.internal_port_range_start,
+                self.internal_port_range_end,
+                default_ipc_port(),
+                default_internal_start(),
+                default_internal_end()
             ));
-            self.default_memory_warn_percent = default_memory_warn_percent();
+            self.ipc_port = default_ipc_port();
+            self.internal_port_range_start = default_internal_start();
+            self.internal_port_range_end = default_internal_end();
         }
-        let reserved = self.reserved_ports();
-        if reserved.in_internal_range(self.ipc_port) {
-            problems.push(format!("ipc_port {} lies inside the internal port range; it will never be handed out", self.ipc_port));
-        }
-
-        let mut port_owners: HashMap<u16, Vec<String>> = HashMap::new();
-        for (name, p_cfg) in &self.projects {
-            if let Some(port) = p_cfg.port.filter(|_| p_cfg.proxy) {
-                port_owners.entry(port).or_default().push(name.clone());
-            }
-        }
-
-        let mut names: Vec<String> = self.projects.keys().cloned().collect();
-        names.sort();
-        for name in names {
-            let mut p_cfg = self.projects.remove(&name).expect("key from the map");
-            p_cfg.name = name.clone();
-            p_cfg.cwd = crate::path::simplify_path(Path::new(&p_cfg.cwd)).to_string_lossy().to_string();
-            if p_cfg.log_file.is_none() {
-                p_cfg.log_file = Some(self.log_dir.join(format!("{}.log", name)));
-            }
-
-            let result = p_cfg.validate().and_then(|()| match p_cfg.port.filter(|_| p_cfg.proxy) {
-                Some(port) => reserved.check_public_port(port).and_then(|()| match port_owners.get(&port) {
-                    Some(owners) if owners.len() > 1 => {
-                        let mut owners = owners.clone();
-                        owners.sort();
-                        Err(format!("public port {} is claimed by several projects ({})", port, owners.join(", ")))
-                    }
-                    _ => Ok(()),
-                }),
-                None => Ok(()),
-            });
-
-            match result {
-                Ok(()) => {
-                    self.projects.insert(name, p_cfg);
-                }
-                Err(e) => problems.push(format!("project '{}' skipped: {}", name, e)),
-            }
-        }
+        clamp_setting(&mut problems, "proxy_idle_timeout", &mut self.proxy_idle_timeout, 1, MAX_TIMEOUT_SECS);
+        clamp_setting(&mut problems, "shutdown_timeout", &mut self.shutdown_timeout, 0, MAX_TIMEOUT_SECS);
+        clamp_setting(&mut problems, "memory_leak_window_minutes", &mut self.memory_leak_window_minutes, 0, MAX_LEAK_WINDOW_MINUTES);
         problems
     }
 
@@ -334,14 +390,78 @@ impl ReservedPorts {
     }
 }
 
+/// Upper bound for every timeout and delay setting: far above any real need, and small enough that
+/// `Instant::now() + Duration::from_secs(value)` can never overflow.
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+/// Rotation walks every backup while it holds the log, so a huge count would stall the app's output.
+pub const MAX_LOG_BACKUPS: u32 = 100;
+const MAX_LOG_MB: u64 = 1_048_576;
+const MAX_LEAK_WINDOW_MINUTES: u64 = 7 * 24 * 60;
+
+fn clamp_setting(problems: &mut Vec<String>, name: &str, value: &mut u64, min: u64, max: u64) {
+    let clamped = (*value).clamp(min, max);
+    if clamped != *value {
+        problems.push(format!("{} {} is out of range ({}-{}); using {}", name, value, min, max, clamped));
+        *value = clamped;
+    }
+}
+
+/// Control characters (CR/LF in particular) would let a value inject lines into the health-check request.
+fn has_control_chars(text: &str) -> bool {
+    text.chars().any(char::is_control)
+}
+
 impl ProjectConfig {
+    /// Public port the proxy listens on, if the project is proxied.
+    pub fn public_port(&self) -> Option<u16> {
+        self.port.filter(|_| self.proxy)
+    }
+
+    /// Brings numeric settings into their allowed range, returning one message per change. Used when loading
+    /// files from disk, so an old file with an extreme value still loads; `validate` rejects such values instead.
+    pub fn clamp_limits(&mut self) -> Vec<String> {
+        let mut problems = Vec::new();
+        for (name, value, min, max) in [
+            ("startup_timeout", &mut self.startup_timeout, 1, MAX_TIMEOUT_SECS),
+            ("drain_timeout", &mut self.drain_timeout, 0, MAX_TIMEOUT_SECS),
+            ("stop_timeout", &mut self.stop_timeout, 0, MAX_TIMEOUT_SECS),
+            ("hook_timeout", &mut self.hook_timeout, 1, MAX_TIMEOUT_SECS),
+            ("restart_backoff_seconds", &mut self.restart_backoff_seconds, 0, MAX_TIMEOUT_SECS),
+            ("max_backoff_seconds", &mut self.max_backoff_seconds, 1, MAX_TIMEOUT_SECS),
+            ("min_uptime", &mut self.min_uptime, 0, MAX_TIMEOUT_SECS),
+            ("max_log_mb", &mut self.max_log_mb, 1, MAX_LOG_MB),
+        ] {
+            clamp_setting(&mut problems, name, value, min, max);
+        }
+        if self.log_backups > MAX_LOG_BACKUPS {
+            problems.push(format!("log_backups {} is more than {}; using {}", self.log_backups, MAX_LOG_BACKUPS, MAX_LOG_BACKUPS));
+            self.log_backups = MAX_LOG_BACKUPS;
+        }
+        problems
+    }
+
     /// Checks one project's settings. The error explains what to change.
     pub fn validate(&self) -> Result<(), String> {
         if !is_valid_project_name(&self.name) {
-            return Err("name must be 1-100 letters, digits, '_' or '-'".to_string());
+            return Err(format!(
+                "name '{}' is invalid: use 1-100 letters, digits, '_' or '-', and not a reserved Windows name (con, nul, com1, ...)",
+                self.name
+            ));
         }
         if self.proxy && self.port.is_none_or(|p| p == 0) {
             return Err("'port' is required (set 'proxy: false' for workers without a port)".to_string());
+        }
+        if self.container_port == Some(0) {
+            return Err("'container_port' must be between 1 and 65535".to_string());
+        }
+        if let Some(problem) = self.clone().clamp_limits().into_iter().next() {
+            return Err(problem);
+        }
+        if has_control_chars(&self.health_check) || self.health_check.contains(' ') {
+            return Err("'health_check' must be a URL path without spaces or control characters".to_string());
+        }
+        if self.health_check_host.as_deref().is_some_and(|h| has_control_chars(h) || h.contains(' ')) {
+            return Err("'health_check_host' must not contain spaces or control characters".to_string());
         }
         let is_docker = self.runtime.as_deref() == Some("docker") || self.image.is_some();
         if is_docker && self.image.as_deref().is_none_or(str::is_empty) {
@@ -387,10 +507,11 @@ impl ProjectConfig {
         let mut env = HashMap::new();
         if let Some(file) = &self.env_file {
             let path = if file.is_relative() && !self.cwd.is_empty() { Path::new(&self.cwd).join(file) } else { file.clone() };
-            if !path.exists() {
-                error!("[{}] env_file {:?} does not exist", self.name, path);
+            match read_env_file(&path) {
+                Ok(vars) => env.extend(vars),
+                // The app would otherwise start silently without its secrets (database URL, keys).
+                Err(e) => error!("[{}] env_file {:?} could not be loaded: {}", self.name, path, e),
             }
-            env.extend(load_env_file(&path));
         }
         env.extend(self.env.clone());
         env
@@ -412,8 +533,9 @@ impl ProjectConfig {
         if self.proxy && self.port.is_none() {
             self.port = Some(find_free_public_port(3000));
         }
-        if self.log_file.is_none() {
-            self.log_file = Some(get_default_log_dir().join(format!("{}.log", self.name)));
+        // Left unset (older versions stored the default path) so the daemon applies the global `log_dir`.
+        if self.log_file.as_deref() == Some(get_project_log_path(&self.name).as_path()) {
+            self.log_file = None;
         }
         self
     }
@@ -442,7 +564,10 @@ pub fn load_single_project_file<P: AsRef<Path>>(path: P) -> Result<ProjectConfig
         }
     };
 
-    let project = project.ok_or_else(|| ConfigError::Validation(format!("Could not parse valid project configuration from {:?}", p)))?;
+    let mut project = project.ok_or_else(|| ConfigError::Validation(format!("Could not parse valid project configuration from {:?}", p)))?;
+    for problem in project.clamp_limits() {
+        warn!("{:?}: {}", p, problem);
+    }
     project.validate().map_err(|e| ConfigError::Validation(format!("{:?}: {}", p, e)))?;
     Ok(project)
 }
@@ -680,26 +805,55 @@ pub fn windows_folder_problem(cwd: &str) -> Option<String> {
     }
 }
 
+/// Device names Windows reserves in every folder: `logs\nul.log` would silently go nowhere.
+const WINDOWS_RESERVED_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2",
+    "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// A name that is safe as a file name on every OS: 1-100 ASCII letters, digits, `_` or `-` (no surrounding
+/// whitespace, no path characters) and not a reserved Windows device name. Rejected on every OS, so a config
+/// written on Linux also works on Windows.
 pub fn is_valid_project_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 100 {
+    if name.is_empty() || name.len() > 100 {
         return false;
     }
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return false;
     }
-    trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !WINDOWS_RESERVED_NAMES.iter().any(|reserved| reserved.eq_ignore_ascii_case(name))
 }
 
+/// Reads a `.env` file; missing or unreadable files are logged and yield no variables.
 pub fn load_env_file<P: AsRef<Path>>(filepath: P) -> HashMap<String, String> {
-    let mut env_vars = HashMap::new();
-    let content = match fs::read_to_string(filepath) {
-        Ok(c) => c,
-        Err(_) => return env_vars,
-    };
+    let path = filepath.as_ref();
+    read_env_file(path).unwrap_or_else(|e| {
+        warn!("env file {:?} could not be loaded: {}", path, e);
+        HashMap::new()
+    })
+}
 
+/// Text of an env file: UTF-8 (a BOM is dropped) or UTF-16 with a BOM, which Notepad writes as "Unicode".
+fn decode_env_text(bytes: &[u8]) -> Result<String, String> {
+    let utf16 = |bytes: &[u8], from_bytes: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| from_bytes(*pair)).collect();
+        String::from_utf16(&units).map_err(|_| "invalid UTF-16 text".to_string())
+    };
+    match bytes {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).map_err(|_| "invalid UTF-8 text".to_string()),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8(bytes.to_vec()).map_err(|_| "the file is not UTF-8 text; save it as UTF-8".to_string()),
+    }
+}
+
+fn read_env_file(path: &Path) -> Result<HashMap<String, String>, String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    Ok(parse_env_text(&decode_env_text(&bytes)?))
+}
+
+fn parse_env_text(content: &str) -> HashMap<String, String> {
+    let mut env_vars = HashMap::new();
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -997,5 +1151,106 @@ projects:
         assert!(!is_valid_project_name("app name"));
         assert!(!is_valid_project_name("app$name"));
         assert!(!is_valid_project_name(&"a".repeat(101)));
+        assert!(!is_valid_project_name(" app"), "surrounding whitespace is not trimmed away");
+        assert!(!is_valid_project_name("app\n"));
+        for reserved in ["con", "NUL", "Aux", "com1", "LPT9", "prn"] {
+            assert!(!is_valid_project_name(reserved), "{}", reserved);
+        }
+        assert!(is_valid_project_name("console"));
+        assert!(is_valid_project_name("com10"));
+    }
+
+    fn project_yaml(entries: &str) -> PynConfig {
+        serde_yaml::from_str(&format!("projects:\n{}", entries)).unwrap()
+    }
+
+    #[test]
+    fn a_broken_project_does_not_drop_a_valid_one_on_the_same_port() {
+        let mut cfg = project_yaml(
+            "  web:\n    cwd: /srv/web\n    port: 3000\n    cmd: node web.js\n  broken:\n    cwd: /srv/b\n    port: 3000\n",
+        );
+        let problems = cfg.validate_and_normalize();
+        assert!(cfg.projects.contains_key("web"), "{:?}", problems);
+        assert_eq!(problems.len(), 1, "{:?}", problems);
+        assert!(problems[0].contains("broken"));
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_keep_the_first() {
+        let mut cfg = project_yaml(
+            "  app:\n    cwd: /srv/a\n    port: 3000\n    cmd: a\n  App:\n    cwd: /srv/b\n    port: 3001\n    cmd: b\n",
+        );
+        let problems = cfg.validate_and_normalize();
+        assert_eq!(cfg.projects.keys().collect::<Vec<_>>(), vec!["App"], "sorted order: 'App' < 'app'");
+        assert!(problems[0].contains("differs only in case"), "{:?}", problems);
+    }
+
+    #[test]
+    fn extreme_values_are_clamped_on_load_and_rejected_on_validate() {
+        let mut cfg = project_yaml(
+            "  app:\n    cwd: /srv/a\n    port: 3000\n    cmd: a\n    startup_timeout: 0\n    drain_timeout: 18446744073709551615\n    max_log_mb: 0\n    log_backups: 100000\n",
+        );
+        let problems = cfg.validate_and_normalize();
+        let app = &cfg.projects["app"];
+        assert_eq!(app.startup_timeout, 1);
+        assert_eq!(app.drain_timeout, MAX_TIMEOUT_SECS);
+        assert_eq!(app.max_log_mb, 1);
+        assert_eq!(app.log_backups, MAX_LOG_BACKUPS);
+        assert_eq!(problems.len(), 4, "{:?}", problems);
+
+        let raw = ProjectConfig { name: "a".into(), port: Some(1), cmd: Some("x".into()), stop_timeout: u64::MAX, ..ProjectConfig::default() };
+        assert!(raw.validate().unwrap_err().contains("stop_timeout"));
+    }
+
+    #[test]
+    fn health_check_values_cannot_inject_request_lines() {
+        let base = ProjectConfig { name: "a".into(), port: Some(1), cmd: Some("x".into()), ..ProjectConfig::default() };
+        let bad_path = ProjectConfig { health_check: "/\r\nX-Evil: 1".into(), ..base.clone() };
+        assert!(bad_path.validate().is_err());
+        let bad_host = ProjectConfig { health_check_host: Some("example.com\r\nX: y".into()), ..base.clone() };
+        assert!(bad_host.validate().is_err());
+        let zero_container = ProjectConfig { container_port: Some(0), ..base.clone() };
+        assert!(zero_container.validate().is_err());
+        assert!(base.validate().is_ok());
+    }
+
+    #[test]
+    fn unsafe_global_settings_fall_back_to_defaults() {
+        let mut cfg: PynConfig =
+            serde_yaml::from_str("ipc_host: 0.0.0.0\nproxy_bind_host: localhost\nipc_port: 19500\n").unwrap();
+        let problems = cfg.validate_and_normalize();
+        assert_eq!(cfg.ipc_host, "127.0.0.1");
+        assert_eq!(cfg.proxy_bind_host, "0.0.0.0");
+        assert_eq!(cfg.ipc_port, 46800);
+        assert_eq!(problems.len(), 3, "{:?}", problems);
+
+        let mut v6: PynConfig = serde_yaml::from_str("ipc_host: '::1'\nproxy_bind_host: '::'\n").unwrap();
+        assert!(v6.validate_and_normalize().is_empty());
+        assert_eq!((v6.ipc_host.as_str(), v6.proxy_bind_host.as_str()), ("::1", "::"));
+
+        let mut zero: PynConfig = serde_yaml::from_str("ipc_port: 0\n").unwrap();
+        assert_eq!(zero.validate_and_normalize().len(), 1);
+        assert_eq!(zero.ipc_port, 46800);
+    }
+
+    #[test]
+    fn env_files_with_a_bom_or_utf16_are_read() {
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(b"FIRST=1\nSECOND=2\n");
+        let vars = parse_env_text(&decode_env_text(&utf8_bom).unwrap());
+        assert_eq!(vars.get("FIRST").map(String::as_str), Some("1"), "the BOM must not become part of the key");
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("KEY=value\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(parse_env_text(&decode_env_text(&utf16).unwrap()).get("KEY").map(String::as_str), Some("value"));
+
+        assert!(decode_env_text(&[0x41, 0xFF, 0x42]).is_err(), "not UTF-8 is an error, not an empty file");
+    }
+
+    #[test]
+    fn unreadable_env_file_is_an_error() {
+        let missing = std::env::temp_dir().join(format!("pyn_no_such_env_{}", std::process::id()));
+        assert!(read_env_file(&missing).is_err());
+        assert!(load_env_file(&missing).is_empty());
     }
 }

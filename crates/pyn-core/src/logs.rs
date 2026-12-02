@@ -1,9 +1,12 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tracing::warn;
+
+use crate::config::MAX_LOG_BACKUPS;
 
 /// Size-rotated log file owned by the daemon (apps write to a pipe, never to the file directly,
 /// so the file can always be rotated — also on Windows).
@@ -15,14 +18,27 @@ pub struct RotatingLog {
     backups: u32,
     file: Option<tokio::fs::File>,
     size: u64,
+    /// After a failed rotation (a backup locked by a viewer or antivirus), output keeps going to the current
+    /// file and rotation is retried only after this moment, instead of failing on every write.
+    rotate_retry_at: Option<Instant>,
 }
 
 /// One log per project, shared by every instance (old and new overlap during a hot-swap) and its hooks.
 pub type SharedLog = Arc<Mutex<RotatingLog>>;
 
+const ROTATE_RETRY_DELAY: Duration = Duration::from_secs(60);
+
 impl RotatingLog {
+    /// `max_mb` is at least 1 (0 would turn rotation off) and `backups` at most `MAX_LOG_BACKUPS`.
     pub fn shared(path: PathBuf, max_mb: u64, backups: u32) -> SharedLog {
-        Arc::new(Mutex::new(Self { path, max_bytes: max_mb.saturating_mul(1024 * 1024), backups, file: None, size: 0 }))
+        Arc::new(Mutex::new(Self {
+            path,
+            max_bytes: max_mb.max(1).saturating_mul(1024 * 1024),
+            backups: backups.min(MAX_LOG_BACKUPS),
+            file: None,
+            size: 0,
+            rotate_retry_at: None,
+        }))
     }
 
     pub fn path(&self) -> &Path {
@@ -33,8 +49,23 @@ impl RotatingLog {
         if self.file.is_none() {
             self.open().await?;
         }
-        if self.max_bytes > 0 && self.size > 0 && self.size + data.len() as u64 > self.max_bytes {
-            self.rotate().await?;
+        let rotation_due = self.size > 0 && self.size + data.len() as u64 > self.max_bytes;
+        if rotation_due && self.rotate_retry_at.is_none_or(|at| Instant::now() >= at) {
+            match self.rotate().await {
+                Ok(()) => self.rotate_retry_at = None,
+                Err(e) => {
+                    warn!(
+                        "Could not rotate log {:?}: {} (writing on; retrying in {}s)",
+                        self.path,
+                        e,
+                        ROTATE_RETRY_DELAY.as_secs()
+                    );
+                    self.rotate_retry_at = Some(Instant::now() + ROTATE_RETRY_DELAY);
+                    if self.file.is_none() {
+                        self.open().await?;
+                    }
+                }
+            }
         }
         let file = self.file.as_mut().expect("opened above");
         file.write_all(data).await?;
@@ -66,7 +97,12 @@ impl RotatingLog {
         if let Some(parent) = self.path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let file = tokio::fs::OpenOptions::new().create(true).append(true).open(&self.path).await?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.create(true).append(true);
+        // App output often contains secrets: owner and operators group only (the log dir is setgid to it).
+        #[cfg(unix)]
+        options.mode(0o640);
+        let file = options.open(&self.path).await?;
         self.size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
         self.file = Some(file);
         Ok(())
@@ -170,6 +206,30 @@ mod tests {
         assert!(backup_path(&path, 2).exists());
         assert!(!backup_path(&path, 3).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_rotation_keeps_writing_instead_of_dropping_output() {
+        let dir = temp_dir("rotate_fail");
+        let path = dir.join("app.log");
+        // A directory where the first backup should go makes every rotation fail, on every OS.
+        std::fs::create_dir_all(backup_path(&path, 1)).unwrap();
+        let log = RotatingLog::shared(path.clone(), 1, 1);
+        let chunk = vec![b'x'; 600 * 1024];
+        for _ in 0..3 {
+            log.lock().await.write(&chunk).await.expect("output is never dropped because rotation failed");
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 3 * 600 * 1024);
+        assert!(log.lock().await.rotate_retry_at.is_some(), "rotation is retried later, not on every write");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_size_and_huge_backup_counts_are_bounded() {
+        let log = RotatingLog::shared(PathBuf::from("unused.log"), 0, u32::MAX);
+        let log = log.try_lock().unwrap();
+        assert_eq!(log.max_bytes, 1024 * 1024);
+        assert_eq!(log.backups, MAX_LOG_BACKUPS);
     }
 
     #[tokio::test]

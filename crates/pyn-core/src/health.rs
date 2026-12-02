@@ -32,7 +32,8 @@ pub async fn wait_for_health(target: &HealthTarget<'_>, timeout_secs: u64) -> (b
         return (true, None);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    // Clamped so a config that skipped validation can't overflow `Instant + Duration` (a panic).
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.min(crate::config::MAX_TIMEOUT_SECS));
     let mut poll_interval = Duration::from_millis(300);
 
     while Instant::now() < deadline {
@@ -84,9 +85,11 @@ async fn probe_tcp(port: u16) -> bool {
 async fn probe_http(target: &HealthTarget<'_>) -> bool {
     let Some(mut stream) = connect_loopback(target.port).await else { return false };
 
-    let path = if target.path.starts_with('/') { target.path } else { "/" };
+    // Validation rejects these values too; checked again because they go straight into the request text.
+    let unsafe_text = |text: &str| text.chars().any(|c| c.is_control() || c == ' ');
+    let path = if target.path.starts_with('/') && !unsafe_text(target.path) { target.path } else { "/" };
     let default_host = format!("127.0.0.1:{}", target.port);
-    let host = target.host_header.unwrap_or(&default_host);
+    let host = target.host_header.filter(|h| !unsafe_text(h)).unwrap_or(&default_host);
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: PYN-HealthCheck/1.0\r\nConnection: close\r\n\r\n",
         path, host
