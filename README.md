@@ -454,11 +454,10 @@ ISCC.exe setup.iss
 ---
 
 ### CI and releases (GitHub Actions)
-- **Every push / pull request** runs `.github/workflows/ci.yml`: clippy and the tests on Linux and Windows.
-  Nothing is versioned or published.
-- **A release is cut on demand**: Actions → **Release** → Run workflow on `main`, with `bump` = `auto`
-  (default), `patch`, `minor` or `major`. `auto` derives the version from the commit messages since the last
-  tag ([Conventional Commits](https://www.conventionalcommits.org)):
+- **Pull requests and pushes to other branches** run `.github/workflows/ci.yml`: clippy and the tests on
+  Linux and Windows. Nothing is versioned or published.
+- **Every push to `main` is released automatically** by `.github/workflows/release.yml`. The version comes
+  from the commit messages since the last tag ([Conventional Commits](https://www.conventionalcommits.org)):
 
   | Commits since the last release contain | Example | Next version |
   |---|---|---|
@@ -466,14 +465,17 @@ ISCC.exe setup.iss
   | at least one `feat:` | `feat(cli): add --user` | 1.4.2 → 1.5.0 |
   | `type!:` or a `BREAKING CHANGE:` footer | `feat(config)!: rename log_dir` | 1.4.2 → 2.0.0 |
 
-  Tests and both builds run first. Only if all pass does the workflow commit `chore(release): vX.Y.Z` to
-  `main` (Cargo.toml, Cargo.lock, setup.iss), tag `vX.Y.Z` and publish the GitHub Release with generated
-  notes and these files: `pyn_<v>_amd64.deb`, `pyn-<v>-linux-x86_64.tar.gz`, `pyn.service`,
-  `pyn-setup-<v>.exe`, `pyn-<v>-windows-x86_64.zip`, `SHA256SUMS`.
-  `dry_run` builds the same files as workflow artifacts and changes nothing.
+  Tests and both builds run first. Only if all pass does the workflow tag the pushed commit `vX.Y.Z` and
+  publish the GitHub Release with generated notes and these files: `pyn_<v>_amd64.deb`,
+  `pyn-<v>-linux-x86_64.tar.gz`, `pyn.service`, `pyn-setup-<v>.exe`, `pyn-<v>-windows-x86_64.zip`,
+  `SHA256SUMS`. Nothing is committed back to `main`: the version is written into Cargo.toml only inside the
+  build, so `Cargo.toml` on `main` may lag behind the tags (the tags are the truth).
+  Pushes that only change Markdown are not released; `[skip ci]` in a commit message skips one by hand.
+- Actions → **Release** → Run workflow forces a `patch`, `minor` or `major` bump, or with `dry_run` builds
+  the files as workflow artifacts and changes nothing.
 - The first release (no tag yet) publishes the version already in `Cargo.toml`. To jump to a specific
-  version, raise `[workspace.package] version` by hand and run the release: a version above the last tag is
-  released as is. Pushing a tag `vX.Y.Z` that matches Cargo.toml also publishes it.
+  version, raise `[workspace.package] version` by hand: a version above the last tag is released as is.
+  Pushing a tag `vX.Y.Z` that matches Cargo.toml also publishes it.
 
 Preview the next version locally: `bash scripts/release/next-version.sh` (prints the version and why).
 

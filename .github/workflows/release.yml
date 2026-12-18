@@ -1,14 +1,20 @@
 name: Release
 
-# Releases are cut on demand, never per push:
-#   Actions → Release → Run workflow (branch main), bump = auto | patch | minor | major.
-# auto picks the version from the Conventional Commits since the last tag (feat → minor, fix and the rest →
-# patch, `type!:` / BREAKING CHANGE → major; see scripts/release/next-version.sh). Tests and both builds run
-# first; only when all of them pass is the version committed to main, tagged vX.Y.Z and published.
-# dry_run builds everything as workflow artifacts and changes nothing.
+# Every push to main is released automatically once the tests and both builds pass:
+#   the version comes from the Conventional Commits since the last tag (feat → minor, fix and the rest →
+#   patch, `type!:` / BREAKING CHANGE → major; see scripts/release/next-version.sh), the pushed commit is
+#   tagged vX.Y.Z and the GitHub Release is published with the Windows and Linux files.
+# Nothing is committed back to main (that would make every local push be rejected until a pull): the
+# version is written into Cargo.toml/setup.iss only inside the build jobs, so the binaries report it.
+# Pushes that only touch Markdown are not released; put [skip ci] in a commit message to skip one by hand.
 #
-# Pushing a tag vX.Y.Z by hand (with Cargo.toml already at X.Y.Z) still works and publishes that tag.
+# Actions → Release → Run workflow still works, to force a patch/minor/major bump or to dry_run (build only,
+# change nothing). Pushing a tag vX.Y.Z by hand (with Cargo.toml already at X.Y.Z) publishes that tag.
 on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["**/*.md"]
   workflow_dispatch:
     inputs:
       bump:
@@ -17,11 +23,9 @@ on:
         options: [auto, patch, minor, major]
         default: auto
       dry_run:
-        description: Build only; do not commit, tag or publish
+        description: Build only; do not tag or publish
         type: boolean
         default: false
-  push:
-    tags: ["v*"]
 
 permissions:
   contents: read
@@ -192,24 +196,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Install Rust
+      # Tag only now that tests and both builds passed. A tag pushed with GITHUB_TOKEN starts no other
+      # workflow, so this does not trigger a second release.
+      - name: Tag
         if: needs.plan.outputs.from_tag != 'true'
         run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-          rustup default "$RUST_VERSION"
-      # Commit + tag only now that tests and both builds passed. Pushes made with GITHUB_TOKEN start no other
-      # workflow, so this commit does not trigger CI or a second release.
-      - name: Commit version and tag
-        if: needs.plan.outputs.from_tag != 'true'
-        run: |
-          bash scripts/release/set-version.sh "$VERSION"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          # The first release keeps the version already in Cargo.toml: nothing to commit, only to tag.
-          git diff --quiet || git commit -am "chore(release): v$VERSION"
-          git tag -a "v$VERSION" -m "PYN v$VERSION"
-          # Fails (and publishes nothing) if main moved since this run started: run the release again.
-          git push origin "HEAD:refs/heads/main"
+          git tag -a "v$VERSION" -m "PYN v$VERSION" "$GITHUB_SHA"
           git push origin "v$VERSION"
       - uses: actions/download-artifact@v4
         with:

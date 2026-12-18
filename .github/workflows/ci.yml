@@ -1,10 +1,11 @@
 name: CI
 
-# Every push and pull request: clippy + tests on Linux and Windows. Never versions or publishes anything
-# (that is release.yml, started by hand). release.yml also calls this workflow as its test gate.
+# Pushes to other branches and pull requests: clippy + tests on Linux and Windows. Never versions or
+# publishes anything. Pushes to main are tested by release.yml, which calls this workflow as its test gate
+# before it releases.
 on:
   push:
-    branches: [main]
+    branches-ignore: [main]
   pull_request:
   workflow_call:
 

@@ -7,7 +7,8 @@
 # auto reads the Conventional Commit messages since the last `vX.Y.Z` tag:
 #   `type!:` or a `BREAKING CHANGE:` footer -> major, `feat:` -> minor, anything else -> patch.
 # Without any tag yet, auto releases the version already in Cargo.toml (the first release).
-# A Cargo.toml version raised by hand above the last tag is released as it is.
+# A Cargo.toml version raised by hand above the last tag is released as it is; otherwise the last tag is
+# bumped (Cargo.toml on main is not kept in step: release builds write the version without committing it).
 set -euo pipefail
 
 bump="${1:-auto}"
@@ -65,10 +66,8 @@ if version_gt "$current" "$released"; then
     printf 'version=%s\nbump=%s\n' "$current" "manual"
     exit 0
 fi
-if [ "$current" != "$released" ]; then
-    echo "Cargo.toml version $current is lower than the last release $last_tag; fix Cargo.toml first" >&2
-    exit 1
-fi
+# Otherwise Cargo.toml may lag behind the tags (release builds set the version without committing it):
+# the tags are the truth, and the next version is bumped from the last one.
 
 if [ "$bump" = auto ]; then
     messages=$(git log "$last_tag"..HEAD --format='%s%n%b')
