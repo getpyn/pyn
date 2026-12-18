@@ -483,6 +483,12 @@ impl Supervisor {
             _ = instance.wait_exit() => Err(format!("process exited during startup (see `pyn logs {}`)", name)),
             _ = self.shutdown.cancelled() => Err("daemon is shutting down".to_string()),
         };
+        // Whatever answered the health check, an instance whose process is already gone is not started: another
+        // program may hold its internal port (see the internal port race in AGENTS.md).
+        let outcome = match outcome {
+            Ok(_) if instance.has_exited() => Err(format!("process exited during startup (see `pyn logs {}`)", name)),
+            other => other,
+        };
         match outcome {
             Ok(latency) => Ok((instance, latency)),
             Err(e) => {
@@ -1438,18 +1444,25 @@ mod tests {
         dir
     }
 
-    async fn free_port() -> u16 {
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+    /// A private block of 50 internal ports for one test supervisor, in 29000-32499: above the public test
+    /// ports (`public_port`, 23000-28999) and below the Linux ephemeral range. A block taken after `bind(0)`
+    /// depends on the OS's ephemeral range; where that range is low (seen on a Windows CI runner) it overlapped
+    /// the public ports of parallel tests, and a dead app passed its health check on another test's proxy.
+    pub(super) fn internal_block() -> (u16, u16) {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let start = 29_000 + (std::process::id().wrapping_mul(13).wrapping_add(n) % 70) as u16 * 50;
+        (start, start + 49)
     }
 
     async fn supervisor(dir: &std::path::Path) -> Arc<Supervisor> {
         let state = Arc::new(StateManager::new(Some(dir.join("state.json"))));
-        let base = free_port().await;
-        let allocator = PortAllocator::new(base.saturating_add(1), base.saturating_add(50), Default::default());
+        let (start, end) = internal_block();
+        let allocator = PortAllocator::new(start, end, Default::default());
         let config = PynConfig {
             log_dir: dir.to_path_buf(),
-            internal_port_range_start: base.saturating_add(1),
-            internal_port_range_end: base.saturating_add(50),
+            internal_port_range_start: start,
+            internal_port_range_end: end,
             ..PynConfig::default()
         };
         let proxy = ProxyManager::new(pyn_proxy::ProxySettings { bind_host: "127.0.0.1".into(), ..Default::default() });
@@ -1649,17 +1662,12 @@ mod lifecycle_tests {
     //! End-to-end checks with real processes (Unix): no instance or child survives stop, restart or crash.
     use super::*;
     use std::collections::HashSet;
-    use tokio::net::TcpListener;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("pyn_sup_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    async fn free_port() -> u16 {
-        TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
     }
 
     /// A worker that starts a child of its own, so we can check the whole tree is cleaned up.
@@ -1680,9 +1688,14 @@ mod lifecycle_tests {
 
     async fn supervisor(dir: &std::path::Path) -> Arc<Supervisor> {
         let state = Arc::new(StateManager::new(Some(dir.join("state.json"))));
-        let base = free_port().await;
-        let allocator = PortAllocator::new(base.saturating_add(1), base.saturating_add(50), HashSet::new());
-        let config = PynConfig { log_dir: dir.to_path_buf(), ..PynConfig::default() };
+        let (start, end) = super::tests::internal_block();
+        let allocator = PortAllocator::new(start, end, HashSet::new());
+        let config = PynConfig {
+            log_dir: dir.to_path_buf(),
+            internal_port_range_start: start,
+            internal_port_range_end: end,
+            ..PynConfig::default()
+        };
         Arc::new(Supervisor::new(config, allocator, Arc::new(ProxyManager::default()), state))
     }
 
