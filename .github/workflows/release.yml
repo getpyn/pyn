@@ -1,82 +1,92 @@
 name: Release
 
-# Push a tag `vX.Y.Z` (matching `version` in the root Cargo.toml) to build, test and publish a GitHub Release.
-# Run it manually (Actions → Release → Run workflow) to build the artifacts without publishing anything.
+# Releases are cut on demand, never per push:
+#   Actions → Release → Run workflow (branch main), bump = auto | patch | minor | major.
+# auto picks the version from the Conventional Commits since the last tag (feat → minor, fix and the rest →
+# patch, `type!:` / BREAKING CHANGE → major; see scripts/release/next-version.sh). Tests and both builds run
+# first; only when all of them pass is the version committed to main, tagged vX.Y.Z and published.
+# dry_run builds everything as workflow artifacts and changes nothing.
+#
+# Pushing a tag vX.Y.Z by hand (with Cargo.toml already at X.Y.Z) still works and publishes that tag.
 on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (auto reads the commit messages)
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+      dry_run:
+        description: Build only; do not commit, tag or publish
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
-# Never let two releases of the same ref race each other.
+# One release at a time; a second one waits instead of racing for the same version number.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 env:
-  # Same toolchain as packaging/docker/Dockerfile; bump both together.
+  # Same toolchain as packaging/docker/Dockerfile and ci.yml; bump them together.
   RUST_VERSION: "1.99.1"
   CARGO_TERM_COLOR: always
   CARGO_DEB_VERSION: "3.8.0"
 
 jobs:
-  version:
-    name: Resolve version
+  plan:
+    name: Plan version
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.v.outputs.version }}
+      version: ${{ steps.plan.outputs.version }}
+      bump: ${{ steps.plan.outputs.bump }}
+      from_tag: ${{ steps.plan.outputs.from_tag }}
     steps:
       - uses: actions/checkout@v4
-      - id: v
-        shell: bash
+        with:
+          fetch-depth: 0 # tags and history for the version calculation
+      - id: plan
+        env:
+          BUMP: ${{ inputs.bump }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)
-          if [ -z "$cargo_version" ]; then
-            echo "::error::could not read [workspace.package] version from Cargo.toml"; exit 1
-          fi
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            tag_version="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            cargo_version=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml)
             # The binaries report the Cargo version (pyn --version); a mismatched tag would ship a lie.
-            if [ "$tag_version" != "$cargo_version" ]; then
-              echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_version}"; exit 1
+            if [ "$version" != "$cargo_version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version"; exit 1
+            fi
+            printf 'version=%s\nbump=tag\nfrom_tag=true\n' "$version" >> "$GITHUB_OUTPUT"
+          else
+            if [ "$GITHUB_REF" != refs/heads/main ] && [ "$DRY_RUN" != true ]; then
+              echo "::error::releases are cut from main (this run is on $GITHUB_REF); use dry_run to try another branch"; exit 1
+            fi
+            bash scripts/release/next-version.sh "$BUMP" > plan.txt
+            cat plan.txt >> "$GITHUB_OUTPUT"
+            echo "from_tag=false" >> "$GITHUB_OUTPUT"
+            version=$(sed -n 's/^version=//p' plan.txt)
+            if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+              echo "::error::tag v$version already exists"; exit 1
             fi
           fi
-          echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
+          echo "### Release v$version" >> "$GITHUB_STEP_SUMMARY"
 
-  test-linux:
-    name: Test (Linux)
-    needs: version
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
-          rustup default "$RUST_VERSION"
-      # pyn-gui needs GTK dev libraries on Linux and is never shipped there.
-      - run: cargo clippy --workspace --exclude pyn-gui --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --exclude pyn-gui --locked
-
-  test-windows:
-    name: Test (Windows)
-    needs: version
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust
-        shell: bash
-        run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
-          rustup default "$RUST_VERSION"
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+  test:
+    name: Test
+    needs: plan
+    uses: ./.github/workflows/ci.yml
 
   build-linux:
     name: Build .deb (x86_64, static musl)
-    needs: [version, test-linux]
+    needs: [plan, test]
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust and musl tools
@@ -86,28 +96,30 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
           rustup default "$RUST_VERSION"
           cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
+      # The same edit the publish job commits, so the binaries carry exactly the released version.
+      - name: Set version
+        if: needs.plan.outputs.from_tag != 'true'
+        run: bash scripts/release/set-version.sh "$VERSION"
       - name: Build package
         run: cargo deb -p pyn --target x86_64-unknown-linux-musl --locked
-      - name: Check the binary is static and runs
+      - name: Check the binary is static and reports the version
         run: |
           bin=target/x86_64-unknown-linux-musl/release/pyn
           file "$bin"
           if ! file "$bin" | grep -Eq 'statically linked|static-pie linked'; then
             echo "::error::pyn is not statically linked"; exit 1
           fi
-          "$bin" --version
+          "$bin" --version | tee /dev/stderr | grep -q "$VERSION" || { echo "::error::pyn --version does not report $VERSION"; exit 1; }
       - name: Collect artifacts
         run: |
-          version="${{ needs.version.outputs.version }}"
           mkdir -p dist
           # cargo-deb's output folder differs between versions (target/debian or target/<triple>/debian).
           deb=$(find target -path '*/debian/*.deb' -type f | head -n 1)
           if [ -z "$deb" ]; then echo "::error::cargo deb produced no .deb"; exit 1; fi
-          cp "$deb" "dist/pyn_${version}_amd64.deb"
-          tar -C target/x86_64-unknown-linux-musl/release -czf "dist/pyn-${version}-linux-x86_64.tar.gz" pyn
+          cp "$deb" "dist/pyn_${VERSION}_amd64.deb"
+          tar -C target/x86_64-unknown-linux-musl/release -czf "dist/pyn-${VERSION}-linux-x86_64.tar.gz" pyn
           cp packaging/linux/pyn.service dist/
-          dpkg-deb --info "dist/pyn_${version}_amd64.deb"
-          dpkg-deb --contents "dist/pyn_${version}_amd64.deb"
+          dpkg-deb --info "dist/pyn_${VERSION}_amd64.deb"
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -116,8 +128,10 @@ jobs:
 
   build-windows:
     name: Build Windows (exe + installer)
-    needs: [version, test-windows]
+    needs: [plan, test]
     runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -125,6 +139,10 @@ jobs:
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
+      - name: Set version
+        if: needs.plan.outputs.from_tag != 'true'
+        shell: bash
+        run: bash scripts/release/set-version.sh "$VERSION"
       - run: cargo build --release --locked -p pyn -p pyn-gui
       - name: Install Inno Setup
         shell: pwsh
@@ -139,15 +157,14 @@ jobs:
       - name: Build installer
         shell: pwsh
         run: |
-          & $env:ISCC "/DMyAppVersion=${{ needs.version.outputs.version }}" setup.iss
+          & $env:ISCC "/DMyAppVersion=$env:VERSION" setup.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
       - name: Collect artifacts
         shell: pwsh
         run: |
-          $v = "${{ needs.version.outputs.version }}"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item Output\pyn-setup.exe "dist\pyn-setup-$v.exe"
-          Compress-Archive -Path target\release\pyn.exe, target\release\pyn-gui.exe -DestinationPath "dist\pyn-$v-windows-x86_64.zip"
+          Copy-Item Output\pyn-setup.exe "dist\pyn-setup-$env:VERSION.exe"
+          Compress-Archive -Path target\release\pyn.exe, target\release\pyn-gui.exe -DestinationPath "dist\pyn-$env:VERSION-windows-x86_64.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -155,14 +172,37 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish GitHub Release
-    needs: [version, build-linux, build-windows]
-    # Manual runs only build; publishing needs a real tag.
-    if: github.ref_type == 'tag'
+    name: Tag and publish
+    needs: [plan, build-linux, build-windows]
+    if: github.event_name == 'push' || inputs.dry_run != true
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Rust
+        if: needs.plan.outputs.from_tag != 'true'
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      # Commit + tag only now that tests and both builds passed. Pushes made with GITHUB_TOKEN start no other
+      # workflow, so this commit does not trigger CI or a second release.
+      - name: Commit version and tag
+        if: needs.plan.outputs.from_tag != 'true'
+        run: |
+          bash scripts/release/set-version.sh "$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(release): v$VERSION"
+          git tag -a "v$VERSION" -m "PYN v$VERSION"
+          # Fails (and publishes nothing) if main moved since this run started: run the release again.
+          git push origin "HEAD:refs/heads/main"
+          git push origin "v$VERSION"
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -171,10 +211,9 @@ jobs:
         working-directory: dist
         run: sha256sum * | tee SHA256SUMS
       - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
-          prerelease=""
-          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "PYN $TAG" --generate-notes --verify-tag $prerelease
+          gh release create "v$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "PYN v$VERSION" \
+            --generate-notes \
+            --verify-tag
