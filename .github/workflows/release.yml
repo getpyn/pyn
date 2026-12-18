@@ -119,6 +119,10 @@ jobs:
           cp "$deb" "dist/pyn_${VERSION}_amd64.deb"
           tar -C target/x86_64-unknown-linux-musl/release -czf "dist/pyn-${VERSION}-linux-x86_64.tar.gz" pyn
           cp packaging/linux/pyn.service dist/
+          # Same files under fixed names, so https://github.com/<repo>/releases/latest/download/<name> always
+          # serves the newest release (the website and install.sh link there).
+          cp "dist/pyn_${VERSION}_amd64.deb" dist/pyn_amd64.deb
+          cp "dist/pyn-${VERSION}-linux-x86_64.tar.gz" dist/pyn-linux-x86_64.tar.gz
           dpkg-deb --info "dist/pyn_${VERSION}_amd64.deb"
       - uses: actions/upload-artifact@v4
         with:
@@ -165,6 +169,9 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item Output\pyn-setup.exe "dist\pyn-setup-$env:VERSION.exe"
           Compress-Archive -Path target\release\pyn.exe, target\release\pyn-gui.exe -DestinationPath "dist\pyn-$env:VERSION-windows-x86_64.zip"
+          # Fixed names for releases/latest/download links (see build-linux).
+          Copy-Item "dist\pyn-setup-$env:VERSION.exe" dist\pyn-setup.exe
+          Copy-Item "dist\pyn-$env:VERSION-windows-x86_64.zip" dist\pyn-windows-x86_64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: windows
