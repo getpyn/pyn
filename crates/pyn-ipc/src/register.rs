@@ -96,7 +96,7 @@ fn register_project_in(
             tracing::warn!("Could not undo the registration of '{}': {}", config.name, e);
         }
     };
-    if let Err(e) = fs::write(&save_path, yaml) {
+    if let Err(e) = pyn_core::write_durably(&save_path, yaml.as_bytes()) {
         forget();
         return Err(RegisterError::Io(e.to_string()));
     }
@@ -133,7 +133,7 @@ pub fn update_project(config: &ProjectConfig, host: &str, port: u16, token: Opti
     let body = serde_json::to_value(&stored).map_err(|e| RegisterError::Io(e.to_string()))?;
     let registry = RegistryManager::new(None);
     let previous = PreviousRegistration::capture(&registry, &config.name, &save_path);
-    fs::write(&save_path, yaml).map_err(|e| RegisterError::Io(e.to_string()))?;
+    pyn_core::write_durably(&save_path, yaml.as_bytes()).map_err(|e| RegisterError::Io(e.to_string()))?;
 
     match ipc_call(host, port, "POST", "/add_project", token, Some(&body), ADD_TIMEOUT_SECS) {
         Ok(_) => Ok(save_path),
@@ -189,7 +189,7 @@ impl PreviousRegistration {
     /// Best effort: the add already failed, so a rollback problem is reported but not fatal.
     fn restore(&self, registry: &RegistryManager, name: &str, save_path: &Path) {
         let file_result = match &self.yaml {
-            Some(yaml) => fs::write(save_path, yaml),
+            Some(yaml) => pyn_core::write_durably(save_path, yaml.as_bytes()),
             None => fs::remove_file(save_path),
         };
         if let Err(e) = file_result {

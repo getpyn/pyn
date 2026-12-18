@@ -332,7 +332,7 @@ async fn persist_image(project: &str, image: &str) -> Result<(), String> {
         let mut cfg = pyn_core::load_single_project_file(&save_path).map_err(|e| e.to_string())?;
         cfg.image = Some(image);
         let yaml = serde_yaml::to_string(&cfg).map_err(|e| e.to_string())?;
-        std::fs::write(&save_path, yaml).map_err(|e| format!("{:?}: {}", save_path, e))
+        pyn_core::write_durably(&save_path, yaml.as_bytes()).map_err(|e| format!("{:?}: {}", save_path, e))
     })
     .await
     .map_err(|e| e.to_string())?

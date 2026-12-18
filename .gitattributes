@@ -1,0 +1,4 @@
+# Files executed or parsed on Linux must keep LF line endings on any checkout.
+packaging/linux/** text eol=lf
+packaging/docker/** text eol=lf
+*.sh text eol=lf

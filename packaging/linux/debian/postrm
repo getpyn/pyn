@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+# Only an explicit purge deletes config, project definitions, state and logs; a plain remove keeps them.
+# The `pyn` group is left in place (Debian policy: system groups may still own files).
+if [ "$1" = "purge" ]; then
+    rm -rf /etc/pyn /var/lib/pyn /var/log/pyn
+fi
+
+exit 0

@@ -25,6 +25,23 @@ pub fn signal_group(pgid: u32, signal: Signal) {
     }
 }
 
+/// True while any process is still in the group. EPERM means members exist that we may not signal.
+pub fn group_alive(pgid: u32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    match killpg(Pid::from_raw(pgid as i32), None) {
+        Ok(()) | Err(Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
+
+/// The current soft open-file limit, if it can be read.
+pub fn nofile_limit() -> Option<u64> {
+    use nix::sys::resource::{getrlimit, Resource};
+    getrlimit(Resource::RLIMIT_NOFILE).ok().map(|(soft, _)| soft)
+}
+
 /// Raises the soft open-file limit to the hard limit. The proxy holds two sockets per connection;
 /// the common default soft limit of 1024 would otherwise cap it at a few hundred clients.
 pub fn raise_nofile_limit() {

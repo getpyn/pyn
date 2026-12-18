@@ -9,7 +9,10 @@
 ; Produces: Output\pyn-setup.exe
 
 #define MyAppName "PYN"
-#define MyAppVersion "1.0.0"
+; CI passes /DMyAppVersion=<tag version>; local builds fall back to this value.
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "PYN Contributors"
 #define MyAppExeName "pyn.exe"
 #define MyGuiExeName "pyn-gui.exe"

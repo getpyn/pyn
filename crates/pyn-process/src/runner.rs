@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
@@ -10,8 +11,12 @@ use pyn_core::{PortLease, ProjectConfig, SharedLog};
 
 #[cfg(windows)]
 use crate::windows_job::job::{resume_process, JobObject};
-#[cfg(windows)]
-use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+
+/// How often a stopping instance's process group is checked after its leader exited.
+#[cfg(unix)]
+const GROUP_POLL: Duration = Duration::from_millis(100);
 
 /// How long a killed tree may take to disappear before we report it.
 const KILL_WAIT: Duration = Duration::from_secs(10);
@@ -37,6 +42,11 @@ pub struct RunningProcess {
     pub pid_start_time: Option<u64>,
     port: Option<PortLease>,
     exit_rx: watch::Receiver<bool>,
+    /// Set by `terminate` before SIGTERM, cleared once the group is confirmed gone. While set, the leader's
+    /// exit does not SIGKILL the group: with `sh -c "a && b"` or a wrapper script the leader is the shell,
+    /// which dies on SIGTERM at once while gunicorn / celery are still finishing their work.
+    #[cfg(unix)]
+    stopping: Arc<AtomicBool>,
     #[cfg(windows)]
     job: Arc<JobObject>,
 }
@@ -89,12 +99,19 @@ impl RunningProcess {
         let name = config.name.clone();
         #[cfg(windows)]
         let job_for_waiter = Arc::clone(&job);
+        #[cfg(unix)]
+        let stopping = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let stopping_for_waiter = Arc::clone(&stopping);
         tokio::spawn(async move {
             let status = child.wait().await;
-            // The leader is gone: sweep whatever is left of its tree (orphaned workers, helpers).
             #[cfg(unix)]
             {
-                crate::unix_proc::signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+                // An unexpected exit: sweep whatever is left of its tree (orphaned workers, helpers).
+                // During a stop, `terminate` gives the rest of the group its stop_timeout instead.
+                if !stopping_for_waiter.load(Ordering::SeqCst) {
+                    crate::unix_proc::signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+                }
                 crate::unix_proc::untrack_child(pid);
             }
             #[cfg(windows)]
@@ -117,6 +134,8 @@ impl RunningProcess {
             pid_start_time,
             port,
             exit_rx,
+            #[cfg(unix)]
+            stopping,
             #[cfg(windows)]
             job,
         })
@@ -144,38 +163,63 @@ impl RunningProcess {
 
     /// Immediately kills the whole tree (SIGKILL to the process group / TerminateJobObject).
     pub fn kill_tree(&self) {
-        if self.has_exited() {
-            return;
-        }
+        // A stopping group can outlive its leader; once the waiter has swept it (or `terminate` saw it
+        // empty), signalling the id again could hit a recycled process group.
         #[cfg(unix)]
-        crate::unix_proc::signal_group(self.pid, nix::sys::signal::Signal::SIGKILL);
+        if !self.has_exited() || self.stopping.load(Ordering::SeqCst) {
+            crate::unix_proc::signal_group(self.pid, nix::sys::signal::Signal::SIGKILL);
+        }
         #[cfg(windows)]
-        self.job.terminate();
+        if !self.has_exited() {
+            self.job.terminate();
+        }
     }
 
-    /// Graceful stop: SIGTERM to the group, up to `stop_timeout` seconds, then kill the tree.
-    /// Windows has no graceful signal for windowless console apps, so the tree is ended directly
-    /// (traffic has already been drained by the caller).
-    pub async fn terminate(&self, stop_timeout: u64) {
-        if self.has_exited() {
-            return;
+    /// Waits until the leader has exited and no process is left in its group.
+    #[cfg(unix)]
+    async fn wait_group_gone(&self) {
+        self.wait_exit().await;
+        while crate::unix_proc::group_alive(self.pid) {
+            tokio::time::sleep(GROUP_POLL).await;
         }
-        info!("[{}] Stopping process {} (stop timeout {}s)", self.name, self.pid, stop_timeout);
+    }
 
+    /// Graceful stop: SIGTERM to the group, up to `stop_timeout` seconds for every process in it to exit,
+    /// then kill the tree. Windows has no graceful signal for windowless console apps, so the tree is ended
+    /// directly (traffic has already been drained by the caller).
+    pub async fn terminate(&self, stop_timeout: u64) {
         #[cfg(unix)]
         {
-            crate::unix_proc::signal_group(self.pid, nix::sys::signal::Signal::SIGTERM);
-            if tokio::time::timeout(Duration::from_secs(stop_timeout), self.wait_exit()).await.is_ok() {
+            if self.has_exited() && !self.stopping.load(Ordering::SeqCst) {
                 return;
             }
-            warn!("[{}] Process {} ignored SIGTERM for {}s, killing its process group", self.name, self.pid, stop_timeout);
+            info!("[{}] Stopping process {} (stop timeout {}s)", self.name, self.pid, stop_timeout);
+            // Set before the signal, so the waiter sees it when the leader dies from that signal.
+            self.stopping.store(true, Ordering::SeqCst);
+            crate::unix_proc::signal_group(self.pid, nix::sys::signal::Signal::SIGTERM);
+            if tokio::time::timeout(Duration::from_secs(stop_timeout), self.wait_group_gone()).await.is_ok() {
+                self.stopping.store(false, Ordering::SeqCst);
+                return;
+            }
+            warn!("[{}] Process group {} ignored SIGTERM for {}s, killing it", self.name, self.pid, stop_timeout);
+            self.kill_tree();
+            if tokio::time::timeout(KILL_WAIT, self.wait_group_gone()).await.is_ok() {
+                self.stopping.store(false, Ordering::SeqCst);
+            } else {
+                error!("[{}] Process group {} still running {}s after kill", self.name, self.pid, KILL_WAIT.as_secs());
+            }
         }
         #[cfg(windows)]
-        let _ = stop_timeout;
-
-        self.kill_tree();
-        if tokio::time::timeout(KILL_WAIT, self.wait_exit()).await.is_err() {
-            error!("[{}] Process {} still running {}s after kill", self.name, self.pid, KILL_WAIT.as_secs());
+        {
+            if self.has_exited() {
+                return;
+            }
+            info!("[{}] Stopping process {}", self.name, self.pid);
+            let _ = stop_timeout;
+            self.kill_tree();
+            if tokio::time::timeout(KILL_WAIT, self.wait_exit()).await.is_err() {
+                error!("[{}] Process {} still running {}s after kill", self.name, self.pid, KILL_WAIT.as_secs());
+            }
         }
     }
 }
@@ -183,7 +227,12 @@ impl RunningProcess {
 impl Drop for RunningProcess {
     fn drop(&mut self) {
         // Safety net: every code path should terminate first, but a dropped live instance must not leak.
-        if !self.has_exited() {
+        // On Unix this also covers a `terminate` cancelled after the leader exited (shutdown deadline).
+        #[cfg(unix)]
+        let leftover = !self.has_exited() || self.stopping.load(Ordering::SeqCst);
+        #[cfg(windows)]
+        let leftover = !self.has_exited();
+        if leftover {
             warn!("[{}] Instance {} dropped while running; killing its process tree", self.name, self.pid);
             self.kill_tree();
         }
@@ -348,5 +397,63 @@ mod windows_tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("job still has processes after terminate: {:?}", job.process_ids().unwrap());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    fn config(name: &str, cmd: String, cwd: &std::path::Path) -> ProjectConfig {
+        ProjectConfig {
+            name: name.into(),
+            cmd: Some(cmd),
+            cwd: cwd.to_string_lossy().into_owned(),
+            log_file: Some(cwd.join("app.log")),
+            ..ProjectConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_lets_workers_finish_after_the_wrapper_shell_dies() {
+        let dir = std::env::temp_dir().join(format!("pyn_runner_stop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("finished");
+        let _ = std::fs::remove_file(&marker);
+        // The outer shell (group leader) dies on SIGTERM at once; the worker needs ~1s of clean shutdown,
+        // like gunicorn or celery behind `source venv/bin/activate && ...`.
+        let worker = format!(
+            "trap 'sleep 1; echo ok > \"{}\"; exit 0' TERM; while :; do sleep 0.1; done",
+            marker.display()
+        );
+        let cmd = format!("sh -c '{}'; true", worker.replace('\'', "'\''"));
+        let cfg = config("stopwrap", cmd, &dir);
+        let log = pyn_core::RotatingLog::shared(dir.join("app.log"), 1, 1);
+
+        let instance = RunningProcess::spawn(&cfg, None, log).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        instance.terminate(10).await;
+
+        assert!(marker.exists(), "the worker was killed before its SIGTERM handler finished");
+        assert!(!crate::unix_proc::group_alive(instance.pid), "nothing of the group is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stop_kills_a_group_that_ignores_sigterm_after_the_timeout() {
+        let dir = std::env::temp_dir().join(format!("pyn_runner_kill_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = "sh -c 'trap \"\" TERM; while :; do sleep 0.1; done'; true".to_string();
+        let cfg = config("stopkill", cmd, &dir);
+        let log = pyn_core::RotatingLog::shared(dir.join("app.log"), 1, 1);
+
+        let instance = RunningProcess::spawn(&cfg, None, log).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = std::time::Instant::now();
+        instance.terminate(1).await;
+
+        assert!(started.elapsed() < Duration::from_secs(8), "stop_timeout was not enforced");
+        assert!(!crate::unix_proc::group_alive(instance.pid), "the SIGTERM-ignoring worker survived");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

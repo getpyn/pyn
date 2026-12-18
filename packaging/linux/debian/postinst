@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    # A local, empty operators group: the daemon hands it the data dir (root:pyn 2770) and the token (0640) at
+    # start. Creating it here also keeps a same-named NSS/LDAP group from being picked up later. Members can
+    # make PYN run anything as root, so add users deliberately: sudo usermod -aG pyn <user>
+    if ! getent group pyn >/dev/null; then
+        groupadd --system pyn
+    fi
+fi
+
+#DEBHELPER#
+
+exit 0

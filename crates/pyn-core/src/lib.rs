@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod config;
 pub mod docker_compose;
+pub mod fsutil;
 pub mod health;
 pub mod logs;
 pub mod path;
@@ -16,6 +17,7 @@ pub use config::{
     ProjectConfig, PullPolicy, PynConfig, ReservedPorts,
 };
 pub use docker_compose::parse_docker_compose;
+pub use fsutil::write_durably;
 pub use health::{probe_endpoint, wait_for_health, HealthTarget};
 pub use logs::{tail_lines, RotatingLog, SharedLog};
 pub use path::*;

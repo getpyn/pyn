@@ -30,3 +30,24 @@ windows-service = "0.7"
 
 [build-dependencies]
 winresource = "0.1"
+
+# `cargo deb -p pyn --target x86_64-unknown-linux-musl` (see .github/workflows/release.yml). The musl build is
+# fully static, so the package does not depend on the server's glibc version.
+[package.metadata.deb]
+name = "pyn"
+maintainer = "PYN Contributors"
+copyright = "PYN Contributors"
+section = "admin"
+priority = "optional"
+depends = ""
+extended-description = """\
+Process manager, background daemon and zero-downtime TCP reverse proxy. Supervises bare-metal \
+processes and Docker containers, hot-swaps them behind the proxy with automatic rollback and \
+enforces memory caps. Runs as the systemd service `pyn`."""
+maintainer-scripts = "../../packaging/linux/debian"
+assets = [
+    ["target/release/pyn", "usr/bin/", "755"],
+    ["../../README.md", "usr/share/doc/pyn/README.md", "644"],
+]
+# Upgrades restart the daemon once in postinst (no stop in prerm), so apps are down only for that restart.
+systemd-units = { unit-scripts = "../../packaging/linux", enable = true, start = true, restart-after-upgrade = true }

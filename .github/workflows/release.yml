@@ -1,0 +1,180 @@
+name: Release
+
+# Push a tag `vX.Y.Z` (matching `version` in the root Cargo.toml) to build, test and publish a GitHub Release.
+# Run it manually (Actions → Release → Run workflow) to build the artifacts without publishing anything.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never let two releases of the same ref race each other.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Same toolchain as packaging/docker/Dockerfile; bump both together.
+  RUST_VERSION: "1.99.1"
+  CARGO_TERM_COLOR: always
+  CARGO_DEB_VERSION: "3.8.0"
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p}' Cargo.toml)
+          if [ -z "$cargo_version" ]; then
+            echo "::error::could not read [workspace.package] version from Cargo.toml"; exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            # The binaries report the Cargo version (pyn --version); a mismatched tag would ship a lie.
+            if [ "$tag_version" != "$cargo_version" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${cargo_version}"; exit 1
+            fi
+          fi
+          echo "version=${cargo_version}" >> "$GITHUB_OUTPUT"
+
+  test-linux:
+    name: Test (Linux)
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+      # pyn-gui needs GTK dev libraries on Linux and is never shipped there.
+      - run: cargo clippy --workspace --exclude pyn-gui --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --exclude pyn-gui --locked
+
+  test-windows:
+    name: Test (Windows)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  build-linux:
+    name: Build .deb (x86_64, static musl)
+    needs: [version, test-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
+          rustup default "$RUST_VERSION"
+          cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
+      - name: Build package
+        run: cargo deb -p pyn --target x86_64-unknown-linux-musl --locked
+      - name: Check the binary is static and runs
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/pyn
+          file "$bin"
+          if ! file "$bin" | grep -Eq 'statically linked|static-pie linked'; then
+            echo "::error::pyn is not statically linked"; exit 1
+          fi
+          "$bin" --version
+      - name: Collect artifacts
+        run: |
+          version="${{ needs.version.outputs.version }}"
+          mkdir -p dist
+          # cargo-deb's output folder differs between versions (target/debian or target/<triple>/debian).
+          deb=$(find target -path '*/debian/*.deb' -type f | head -n 1)
+          if [ -z "$deb" ]; then echo "::error::cargo deb produced no .deb"; exit 1; fi
+          cp "$deb" "dist/pyn_${version}_amd64.deb"
+          tar -C target/x86_64-unknown-linux-musl/release -czf "dist/pyn-${version}-linux-x86_64.tar.gz" pyn
+          cp packaging/linux/pyn.service dist/
+          dpkg-deb --info "dist/pyn_${version}_amd64.deb"
+          dpkg-deb --contents "dist/pyn_${version}_amd64.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (exe + installer)
+    needs: [version, test-windows]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - run: cargo build --release --locked -p pyn -p pyn-gui
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          "ISCC=$($iscc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & $env:ISCC "/DMyAppVersion=${{ needs.version.outputs.version }}" setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          $v = "${{ needs.version.outputs.version }}"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item Output\pyn-setup.exe "dist\pyn-setup-$v.exe"
+          Compress-Archive -Path target\release\pyn.exe, target\release\pyn-gui.exe -DestinationPath "dist\pyn-$v-windows-x86_64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [version, build-linux, build-windows]
+    # Manual runs only build; publishing needs a real tag.
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * | tee SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=""
+          case "$TAG" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "PYN $TAG" --generate-notes --verify-tag $prerelease

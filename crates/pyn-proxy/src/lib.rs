@@ -13,6 +13,9 @@ use tracing::{debug, info, warn};
 
 /// Concurrent connections per public port.
 const MAX_CONNECTIONS: usize = 8192;
+/// Bounds of the daemon-wide budget (see `ProxySettings::connection_budget`).
+const MIN_CONNECTION_BUDGET: usize = 256;
+const MAX_CONNECTION_BUDGET: usize = 65_536;
 const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Per direction, per connection. 8 KiB matches tokio's own copy buffer and keeps a full proxy
 /// (MAX_CONNECTIONS) at ~128 MiB of buffers instead of ~256 MiB.
@@ -30,11 +33,27 @@ pub struct ProxySettings {
     pub bind_host: String,
     /// Connections idle in both directions for this long are closed (frees sockets held by dead clients).
     pub idle_timeout: Duration,
+    /// Shared by every public port. The per-port limit alone lets a few busy ports use up the daemon's
+    /// file descriptors, after which IPC, health probes, logs and spawns fail too.
+    pub connection_budget: Arc<Semaphore>,
+}
+
+impl ProxySettings {
+    /// Daemon-wide connection budget for a process allowed `nofile_limit` open files: each proxied connection
+    /// holds two sockets, and `reserve` descriptors stay free for everything else.
+    pub fn budget_for_fd_limit(nofile_limit: u64, reserve: u64) -> usize {
+        let usable = nofile_limit.saturating_sub(reserve) / 2;
+        usize::try_from(usable).unwrap_or(usize::MAX).clamp(MIN_CONNECTION_BUDGET, MAX_CONNECTION_BUDGET)
+    }
 }
 
 impl Default for ProxySettings {
     fn default() -> Self {
-        Self { bind_host: "0.0.0.0".to_string(), idle_timeout: Duration::from_secs(300) }
+        Self {
+            bind_host: "0.0.0.0".to_string(),
+            idle_timeout: Duration::from_secs(300),
+            connection_budget: Arc::new(Semaphore::new(MAX_CONNECTION_BUDGET)),
+        }
     }
 }
 
@@ -143,6 +162,7 @@ impl ProjectProxy {
         let loop_routing = Arc::clone(&routing);
         let loop_hints = Arc::clone(&hints);
         let idle_timeout = settings.idle_timeout;
+        let budget = Arc::clone(&settings.connection_budget);
 
         let accept_task = tokio::spawn(async move {
             let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -183,6 +203,18 @@ impl ProjectProxy {
                     }
                     continue;
                 };
+                let Ok(budget_permit) = Arc::clone(&budget).try_acquire_owned() else {
+                    dropped_at_limit += 1;
+                    if limit_warned_at.is_none_or(|t| t.elapsed() >= LIMIT_WARNING_INTERVAL) {
+                        warn!(
+                            "Proxy daemon-wide connection budget is used up; dropped {} new connection(s) on port {}",
+                            dropped_at_limit, public_port
+                        );
+                        limit_warned_at = Some(Instant::now());
+                        dropped_at_limit = 0;
+                    }
+                    continue;
+                };
                 let Some((backend_port, guard)) = lock_routing(&loop_routing).route() else {
                     debug!("Connection on port {} rejected: no active backend", public_port);
                     continue;
@@ -191,6 +223,7 @@ impl ProjectProxy {
                 let hints = Arc::clone(&loop_hints);
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _budget_permit = budget_permit;
                     let _guard = guard;
                     if let Err(e) = handle_connection(client, client_addr, public_port, backend, idle_timeout, &hints).await {
                         debug!("Proxy connection {} -> :{} failed: {}", client_addr, backend.port, e);
@@ -461,6 +494,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connection_budget_leaves_descriptors_for_the_daemon() {
+        // systemd LimitNOFILE=65536 with 1024 kept back: two sockets per connection.
+        assert_eq!(ProxySettings::budget_for_fd_limit(65_536, 1024), 32_256);
+        // A tiny limit still allows a usable minimum; a huge one is capped.
+        assert_eq!(ProxySettings::budget_for_fd_limit(1024, 1024), MIN_CONNECTION_BUDGET);
+        assert_eq!(ProxySettings::budget_for_fd_limit(u64::MAX, 1024), MAX_CONNECTION_BUDGET);
+    }
+
+    #[test]
     fn proxy_header_formats() {
         let s: SocketAddr = "203.0.113.7:51234".parse().unwrap();
         let d: SocketAddr = "10.0.0.2:443".parse().unwrap();
@@ -527,7 +569,7 @@ mod tests {
         });
 
         let public_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
-        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) });
+        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) , ..Default::default() });
         manager.ensure_proxy("app", public_port, false).await.unwrap();
         manager.swap_target("app", Some(backend_port)).await;
         assert_eq!(manager.current_backend("app"), Some(backend_port));
@@ -557,7 +599,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
         let public_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
-        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_millis(500) });
+        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_millis(500) , ..Default::default() });
         manager.ensure_proxy("idle", public_port, false).await.unwrap();
         manager.swap_target("idle", Some(backend_port)).await;
 
@@ -602,7 +644,7 @@ mod tests {
     async fn moving_the_public_port_keeps_backend_and_connection_counts() {
         let backend_port = echo_backend().await;
         let (old_port, new_port) = (free_port().await, free_port().await);
-        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) });
+        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) , ..Default::default() });
         manager.ensure_proxy("app", old_port, false).await.unwrap();
         manager.swap_target("app", Some(backend_port)).await;
         let open_on_old = round_trip(old_port).await;
@@ -635,7 +677,7 @@ mod tests {
             }
         });
         let public_port = free_port().await;
-        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) });
+        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) , ..Default::default() });
         manager.ensure_proxy("v6", public_port, false).await.unwrap();
         manager.swap_target("v6", Some(backend_port)).await;
         let _client = round_trip(public_port).await;
@@ -650,7 +692,7 @@ mod tests {
         if TcpListener::bind("[::1]:0").await.is_err() {
             return; // host without IPv6
         }
-        let manager = ProxyManager::new(ProxySettings { bind_host: "::1".into(), idle_timeout: Duration::from_secs(30) });
+        let manager = ProxyManager::new(ProxySettings { bind_host: "::1".into(), idle_timeout: Duration::from_secs(30) , ..Default::default() });
         let port = free_port().await;
         manager.ensure_proxy("v6bind", port, false).await.unwrap();
         manager.remove_proxy("v6bind").await;
@@ -659,7 +701,7 @@ mod tests {
     #[tokio::test]
     async fn removed_proxy_releases_the_port_immediately() {
         let port = free_port().await;
-        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) });
+        let manager = ProxyManager::new(ProxySettings { bind_host: "127.0.0.1".into(), idle_timeout: Duration::from_secs(30) , ..Default::default() });
         manager.ensure_proxy("app", port, false).await.unwrap();
         manager.remove_proxy("app").await;
         assert!(!manager.has_proxy("app"));

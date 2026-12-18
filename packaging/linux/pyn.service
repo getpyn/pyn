@@ -1,5 +1,6 @@
-# systemd unit for the PYN daemon.
-#   sudo cp target/release/pyn /usr/local/bin/pyn
+# systemd unit for the PYN daemon. The .deb from GitHub Releases installs it to /lib/systemd/system and enables it.
+# Manual install:
+#   sudo install -m 0755 pyn /usr/bin/pyn
 #   sudo cp packaging/linux/pyn.service /etc/systemd/system/
 #   sudo systemctl daemon-reload && sudo systemctl enable --now pyn
 [Unit]
@@ -9,7 +10,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/pyn daemon
+ExecStart=/usr/bin/pyn daemon
 Restart=on-failure
 RestartSec=5
 

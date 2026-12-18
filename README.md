@@ -209,18 +209,28 @@ pyn list
 ```
 Changing whether PYN starts with Windows stays with administrators.
 
-### Linux (Ubuntu / Debian / RHEL)
+### Linux (Ubuntu / Debian)
+Download `pyn_<version>_amd64.deb` from GitHub Releases. The binary is statically linked, so it does not
+depend on the server's glibc version.
 ```bash
-sudo cp pyn /usr/local/bin/
-sudo cp packaging/linux/pyn.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now pyn     # config /etc/pyn, data /var/lib/pyn, logs /var/log/pyn
-sudo systemctl stop pyn             # drains and stops every app, then exits
+sudo apt install ./pyn_<version>_amd64.deb   # installs /usr/bin/pyn, enables and starts pyn.service
+sudo systemctl status pyn                    # config /etc/pyn, data /var/lib/pyn, logs /var/log/pyn
+sudo systemctl stop pyn                      # drains and stops every app, then exits
+sudo apt remove pyn                          # keeps config, projects and logs (apt purge deletes them)
 ```
-Run CLI commands with `sudo`, or create the `pyn` group to use PYN without it (same model and the same
-security note as PYN Operators on Windows):
+Upgrading with a newer `.deb` restarts the daemon once; apps marked running come back on their own.
+
+Other distributions (RHEL, Alpine…): take `pyn-<version>-linux-x86_64.tar.gz` and `pyn.service` from the release:
 ```bash
-sudo groupadd pyn
+sudo install -m 0755 pyn /usr/bin/pyn
+sudo cp pyn.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now pyn
+```
+Run CLI commands with `sudo`, or use the `pyn` group to use PYN without it (same model and the same
+security note as PYN Operators on Windows). The `.deb` creates the group; otherwise create it yourself:
+```bash
+sudo groupadd pyn                 # not needed with the .deb
 sudo usermod -aG pyn $USER        # and the CI user
 sudo systemctl restart pyn        # gives the group the data dir (root:pyn, 2770) and the token (0640)
 # sign out and back in, then: pyn list
@@ -437,6 +447,18 @@ ISCC.exe setup.iss
 ```
 
 ---
+
+### Publishing a release (GitHub Actions)
+`.github/workflows/release.yml` builds and publishes everything when a version tag is pushed:
+```bash
+# bump [workspace.package] version in Cargo.toml first; the tag must match it
+git tag v1.0.1 && git push origin v1.0.1
+```
+It runs clippy and the tests on Linux and Windows, then attaches to the GitHub Release:
+`pyn_<v>_amd64.deb`, `pyn-<v>-linux-x86_64.tar.gz`, `pyn.service`, `pyn-setup-<v>.exe`,
+`pyn-<v>-windows-x86_64.zip` and `SHA256SUMS`. Tags with a hyphen (`v1.1.0-rc.1`) become pre-releases.
+Running the workflow by hand (Actions → Release → Run workflow) builds the same files as workflow artifacts
+without publishing.
 
 ## License
 

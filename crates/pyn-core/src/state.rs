@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Write;
+use crate::fsutil::write_durably;
 use std::path::{Path, PathBuf};
 use tokio::sync::Mutex;
 use tracing::error;
@@ -131,44 +131,29 @@ fn load(path: &Path) -> HashMap<String, ProjectState> {
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
-        Err(e) => {
-            error!("Could not read state file {:?}: {}. Starting with empty state.", path, e);
-            return HashMap::new();
-        }
+        // The next persist would replace an unreadable file with an empty state, losing every RUNNING target.
+        Err(e) => return set_aside(path, "unreadable", &e.to_string()),
     };
     match serde_json::from_str(&content) {
         Ok(state) => state,
-        Err(e) => {
-            // Keep the broken file for inspection instead of silently overwriting it.
-            let backup = path.with_extension(format!("corrupt-{}", unix_now()));
-            let _ = std::fs::rename(path, &backup);
-            error!(
-                "State file {:?} is corrupt ({}). Moved it to {:?}; projects will not auto-start until started again.",
-                path, e, backup
-            );
-            HashMap::new()
-        }
+        Err(e) => set_aside(path, "corrupt", &e.to_string()),
     }
 }
 
-/// tmp file → fsync → rename → fsync dir: after a crash or power loss the file is either the old or the new version.
-fn write_durably(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp_path = path.with_extension("tmp");
-    {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
+/// Keeps a state file that could not be used for inspection instead of silently overwriting it.
+fn set_aside(path: &Path, reason: &str, detail: &str) -> HashMap<String, ProjectState> {
+    let backup = path.with_extension(format!("{}-{}", reason, unix_now()));
+    match std::fs::rename(path, &backup) {
+        Ok(()) => error!(
+            "State file {:?} is {} ({}). Moved it to {:?}; projects will not auto-start until started again.",
+            path, reason, detail, backup
+        ),
+        Err(rename_err) => error!(
+            "State file {:?} is {} ({}) and could not be moved aside ({}); it will be replaced on the next change.",
+            path, reason, detail, rename_err
+        ),
     }
-    std::fs::rename(&tmp_path, path)?;
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        if let Ok(dir) = std::fs::File::open(dir) {
-            if let Err(e) = dir.sync_all() {
-                tracing::warn!("Could not fsync {:?}: {}", path.parent(), e);
-            }
-        }
-    }
-    Ok(())
+    HashMap::new()
 }
 
 fn unix_now() -> u64 {

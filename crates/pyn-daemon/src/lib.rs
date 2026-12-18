@@ -94,6 +94,24 @@ fn load_projects() -> PynConfig {
     config
 }
 
+/// Descriptors kept back from the proxy for IPC, logs, health probes, Docker and spawning apps.
+#[cfg(unix)]
+const FD_RESERVE: u64 = 1024;
+
+/// Daemon-wide proxy connection budget. Called after `raise_nofile_limit`, so it sees the raised limit.
+fn proxy_connection_budget() -> usize {
+    #[cfg(unix)]
+    {
+        let limit = pyn_process::unix_proc::nofile_limit().unwrap_or(FD_RESERVE * 2);
+        let budget = ProxySettings::budget_for_fd_limit(limit, FD_RESERVE);
+        info!("Proxy connection budget: {} (open-file limit {})", budget, limit);
+        budget
+    }
+    // Windows has no per-process descriptor limit of this kind; the per-port limit still applies.
+    #[cfg(not(unix))]
+    ProxySettings::default().connection_budget.available_permits()
+}
+
 pub async fn run_daemon_with_shutdown(shutdown_rx: tokio::sync::watch::Receiver<bool>) -> Result<(), anyhow::Error> {
     run_daemon_inner(shutdown_rx, None).await
 }
@@ -105,6 +123,9 @@ pub async fn run_daemon_inner(
     ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<(), anyhow::Error> {
     info!("Starting PYN daemon (pid {})...", std::process::id());
+    // Registered before any slow startup work: until then SIGTERM / SIGHUP would still have their default
+    // action and kill the daemon in the middle of leftover cleanup or auto-start.
+    let signals = ShutdownSignals::register();
 
     // A root folder controlled by an ordinary user decides what this (SYSTEM) daemon runs: refuse it before
     // reading any config from it.
@@ -138,6 +159,7 @@ pub async fn run_daemon_inner(
     let proxy_manager = Arc::new(ProxyManager::new(ProxySettings {
         bind_host: config.proxy_bind_host.clone(),
         idle_timeout: Duration::from_secs(config.proxy_idle_timeout.max(1)),
+        connection_budget: Arc::new(tokio::sync::Semaphore::new(proxy_connection_budget())),
     }));
     let port_allocator = PortAllocator::new(
         config.internal_port_range_start,
@@ -178,7 +200,7 @@ pub async fn run_daemon_inner(
 
     let result = tokio::select! {
         res = ipc_server.run() => res.map_err(anyhow::Error::from),
-        _ = wait_for_shutdown(shutdown_rx) => Ok(()),
+        _ = wait_for_shutdown(shutdown_rx, signals) => Ok(()),
     };
     info!("Shutting down: stopping all managed instances (deadline {}s)...", shutdown_timeout.as_secs());
     supervisor.stop_all(shutdown_timeout).await;
@@ -202,22 +224,63 @@ async fn wait_for_watch(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-async fn wait_for_shutdown(shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+/// Signal streams owned by the daemon from the start of `run_daemon_inner`.
+struct ShutdownSignals {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownSignals {
+    fn register() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let register = |kind: SignalKind, label: &str| match signal(kind) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    warn!("Could not install the {} handler: {}", label, e);
+                    None
+                }
+            };
+            Self {
+                sigterm: register(SignalKind::terminate(), "SIGTERM"),
+                sigint: register(SignalKind::interrupt(), "SIGINT"),
+                // SIGHUP (closed terminal / ssh session) must not kill the daemon and orphan its apps.
+                sighup: register(SignalKind::hangup(), "SIGHUP"),
+            }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+}
+
+#[cfg(unix)]
+async fn recv_or_pending(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal.as_mut() {
+        Some(s) => {
+            s.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn wait_for_shutdown(shutdown_rx: tokio::sync::watch::Receiver<bool>, signals: ShutdownSignals) {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        // SIGHUP (closed terminal / ssh session) must not kill the daemon and orphan its apps.
-        let mut sighup = signal(SignalKind::hangup()).ok();
+        let ShutdownSignals { mut sigterm, mut sigint, mut sighup } = signals;
         loop {
             tokio::select! {
                 _ = wait_for_watch(shutdown_rx.clone()) => return,
-                _ = tokio::signal::ctrl_c() => { info!("SIGINT received"); return; }
-                _ = async { match sigterm.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {
+                _ = recv_or_pending(&mut sigint) => { info!("SIGINT received"); return; }
+                _ = recv_or_pending(&mut sigterm) => {
                     info!("SIGTERM received");
                     return;
                 }
-                _ = async { match sighup.as_mut() { Some(s) => { s.recv().await; } None => std::future::pending::<()>().await } } => {
+                _ = recv_or_pending(&mut sighup) => {
                     info!("SIGHUP received; ignoring (the daemon keeps running)");
                 }
             }
@@ -226,6 +289,7 @@ async fn wait_for_shutdown(shutdown_rx: tokio::sync::watch::Receiver<bool>) {
 
     #[cfg(not(unix))]
     {
+        let _ = signals;
         tokio::select! {
             _ = wait_for_watch(shutdown_rx) => {}
             _ = tokio::signal::ctrl_c() => {}
