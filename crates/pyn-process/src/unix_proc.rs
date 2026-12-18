@@ -42,13 +42,20 @@ pub fn nofile_limit() -> Option<u64> {
     getrlimit(Resource::RLIMIT_NOFILE).ok().map(|(soft, _)| soft)
 }
 
+/// The daemon's soft open-file limit before `raise_nofile_limit`. Apps get it back (see `ChildSetup`): some
+/// close every descriptor up to the limit at startup or use `select()`, which breaks above 1024.
+static ORIGINAL_NOFILE_SOFT: OnceLock<u64> = OnceLock::new();
+
 /// Raises the soft open-file limit to the hard limit. The proxy holds two sockets per connection;
 /// the common default soft limit of 1024 would otherwise cap it at a few hundred clients.
 pub fn raise_nofile_limit() {
     use nix::sys::resource::{getrlimit, setrlimit, Resource};
     match getrlimit(Resource::RLIMIT_NOFILE) {
         Ok((soft, hard)) if soft < hard => match setrlimit(Resource::RLIMIT_NOFILE, hard, hard) {
-            Ok(()) => info!("Raised open-file limit from {} to {}", soft, hard),
+            Ok(()) => {
+                let _ = ORIGINAL_NOFILE_SOFT.set(soft);
+                info!("Raised open-file limit from {} to {}", soft, hard);
+            }
             Err(e) => warn!("Could not raise open-file limit (soft {}, hard {}): {}", soft, hard, e),
         },
         Ok(_) => {}
@@ -142,5 +149,75 @@ pub fn reap_foreign_zombies() {
                 debug!("Reaped orphaned process {}", pid);
             }
         }
+    }
+}
+
+/// A Unix account an app runs as, resolved in the daemon before the fork: name-service lookups may
+/// allocate or block, which is not allowed between fork and exec.
+#[derive(Debug, Clone)]
+pub struct RunAs {
+    pub name: String,
+    pub uid: nix::unistd::Uid,
+    pub gid: nix::unistd::Gid,
+    pub groups: Vec<nix::unistd::Gid>,
+    pub home: std::path::PathBuf,
+}
+
+/// Looks up `name` (blocking: NSS may ask LDAP or SSSD). Fails when the account does not exist.
+pub fn resolve_run_as(name: &str) -> std::io::Result<RunAs> {
+    use nix::unistd::User;
+    let user = User::from_name(name)
+        .map_err(|e| std::io::Error::other(format!("could not look up user '{}': {}", name, e)))?
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("user '{}' does not exist", name)))?;
+    #[cfg(target_os = "linux")]
+    let groups = {
+        let cname = std::ffi::CString::new(name)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "user name contains a NUL byte"))?;
+        nix::unistd::getgrouplist(&cname, user.gid)
+            .map_err(|e| std::io::Error::other(format!("could not read the groups of user '{}': {}", name, e)))?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let groups = vec![user.gid];
+    Ok(RunAs { name: user.name, uid: user.uid, gid: user.gid, groups, home: user.dir })
+}
+
+/// What a spawned app or hook changes in itself between fork and exec.
+pub struct ChildSetup {
+    run_as: Option<RunAs>,
+    nofile_soft: Option<u64>,
+}
+
+impl ChildSetup {
+    pub fn new(run_as: Option<RunAs>) -> Self {
+        Self { run_as, nofile_soft: ORIGINAL_NOFILE_SOFT.get().copied() }
+    }
+
+    /// Registers the setup on `command`. The closure only makes system calls with values prepared here.
+    pub fn apply(self, command: &mut tokio::process::Command) {
+        if self.run_as.is_none() && self.nofile_soft.is_none() {
+            return;
+        }
+        let setup = self;
+        // SAFETY: the closure runs in the forked child before exec; it does not allocate, lock or touch
+        // shared state, and only calls setrlimit / setgroups / setgid / setuid.
+        unsafe {
+            command.pre_exec(move || setup.run_in_child());
+        }
+    }
+
+    fn run_in_child(&self) -> std::io::Result<()> {
+        use nix::sys::resource::{getrlimit, setrlimit, Resource};
+        if let Some(soft) = self.nofile_soft {
+            if let Ok((_, hard)) = getrlimit(Resource::RLIMIT_NOFILE) {
+                setrlimit(Resource::RLIMIT_NOFILE, soft.min(hard), hard).map_err(std::io::Error::from)?;
+            }
+        }
+        if let Some(run_as) = &self.run_as {
+            // Groups first: once the uid is dropped, changing groups is no longer permitted.
+            nix::unistd::setgroups(&run_as.groups).map_err(std::io::Error::from)?;
+            nix::unistd::setgid(run_as.gid).map_err(std::io::Error::from)?;
+            nix::unistd::setuid(run_as.uid).map_err(std::io::Error::from)?;
+        }
+        Ok(())
     }
 }

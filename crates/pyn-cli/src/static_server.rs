@@ -9,11 +9,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-/// A client must send its request headers within this time.
-const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-/// Upper bound for sending one response, so a stalled client can't hold a connection slot forever.
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
-const MAX_CONNECTIONS: usize = 512;
+/// A client must send its request headers within this time (idle and slow-header clients hold a slot).
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+/// A client that accepts no data for this long is dropped. Per write, not per response, so a large file on a
+/// slow link still completes while a client that stopped reading frees its slot quickly.
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// About 10 KiB each (header buffer + copy buffer), so the cap costs little memory.
+const MAX_CONNECTIONS: usize = 4096;
+const COPY_CHUNK: usize = 8 * 1024;
 
 pub async fn serve(host: &str, port: u16, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let root = tokio::fs::canonicalize(dir)
@@ -67,26 +70,42 @@ async fn handle(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
         _ => return respond(&mut stream, "405 Method Not Allowed", "Allow: GET, HEAD\r\n", true).await,
     };
 
-    let Some((path, len)) = locate(root, target).await else {
+    let Some(found) = locate(root, target).await else {
         return respond(&mut stream, "404 Not Found", "", include_body).await;
     };
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        content_type(&path),
-        len
+        content_type(&found.path),
+        found.len
     );
-    let send = async {
-        stream.write_all(header.as_bytes()).await?;
-        if include_body {
-            // Never send more than the advertised length, even if the file grows meanwhile.
-            let file = tokio::fs::File::open(&path).await?;
-            tokio::io::copy(&mut file.take(len), &mut stream).await?;
+    match send_file(&mut stream, header.as_bytes(), found, include_body).await {
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(()), // stalled client: drop the connection
+        result => result,
+    }
+}
+
+/// Writes the header and up to `len` bytes of the already opened file (never more than advertised, even if the
+/// file grows meanwhile). Every write must make progress within `WRITE_STALL_TIMEOUT`.
+async fn send_file(stream: &mut TcpStream, header: &[u8], found: Found, include_body: bool) -> std::io::Result<()> {
+    write_with_deadline(stream, header).await?;
+    if include_body {
+        let mut file = found.file.take(found.len);
+        let mut buffer = vec![0u8; COPY_CHUNK];
+        loop {
+            let n = file.read(&mut buffer).await?;
+            if n == 0 {
+                break;
+            }
+            write_with_deadline(stream, &buffer[..n]).await?;
         }
-        stream.shutdown().await
-    };
-    match tokio::time::timeout(RESPONSE_TIMEOUT, send).await {
+    }
+    stream.shutdown().await
+}
+
+async fn write_with_deadline(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    match tokio::time::timeout(WRITE_STALL_TIMEOUT, stream.write_all(data)).await {
         Ok(result) => result,
-        Err(_) => Ok(()), // stalled client: drop the connection
+        Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
     }
 }
 
@@ -124,23 +143,50 @@ async fn respond(stream: &mut TcpStream, status: &str, extra_headers: &str, incl
     stream.shutdown().await
 }
 
-/// The file to serve for `target` and its length. Directories serve their `index.html`.
-/// The result is canonicalised and must lie under `root`, so symlinks can't lead outside it either.
-async fn locate(root: &Path, target: &str) -> Option<(PathBuf, u64)> {
+/// An opened file that is allowed to be served.
+struct Found {
+    file: tokio::fs::File,
+    path: PathBuf,
+    len: u64,
+}
+
+/// The file to serve for `target`. Directories serve their `index.html`. The path is canonicalised and must
+/// lie under `root`; the file is then opened and, on Linux, the opened handle itself is checked again, so a
+/// folder swapped for a symlink between the check and the open can't make it serve a file from elsewhere.
+async fn locate(root: &Path, target: &str) -> Option<Found> {
     let requested = request_path(root, target)?;
     let mut path = tokio::fs::canonicalize(&requested).await.ok()?;
     if !servable(root, &path) {
         return None;
     }
-    let mut meta = tokio::fs::metadata(&path).await.ok()?;
-    if meta.is_dir() {
+    if tokio::fs::metadata(&path).await.ok()?.is_dir() {
         path = tokio::fs::canonicalize(path.join("index.html")).await.ok()?;
         if !servable(root, &path) {
             return None;
         }
-        meta = tokio::fs::metadata(&path).await.ok()?;
     }
-    meta.is_file().then_some((path, meta.len()))
+    let file = open_regular(&path).await?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let opened = tokio::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).await.ok()?;
+        if !servable(root, &opened) {
+            return None;
+        }
+        path = opened;
+    }
+    let meta = file.metadata().await.ok()?;
+    meta.is_file().then_some(Found { file, path, len: meta.len() })
+}
+
+/// Opens without blocking on a FIFO or device someone placed in the site folder (reads of regular files are
+/// unaffected by O_NONBLOCK).
+async fn open_regular(path: &Path) -> Option<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    options.open(path).await.ok()
 }
 
 /// A canonical path is served only when it lies under `root` and none of its components is hidden. Checking

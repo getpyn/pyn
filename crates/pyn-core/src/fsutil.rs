@@ -8,7 +8,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub fn write_durably(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp_path = temp_path_for(path);
     let written = (|| {
-        let mut file = std::fs::File::create(&tmp_path)?;
+        let mut options = std::fs::OpenOptions::new();
+        // A fresh name every time, never through a planted symlink: the daemon runs as root.
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(nix::libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(crate::path::shared_file_mode()))?;
+        }
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);

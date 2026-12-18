@@ -72,7 +72,7 @@ impl RunningProcess {
             None => cmd_str.to_string(),
         };
 
-        let mut env = resolved_env(config).await?;
+        let (mut env, run_as) = launch_env(config).await?;
         if let Some(p) = internal_port {
             env.insert("PORT".to_string(), p.to_string());
         }
@@ -82,7 +82,7 @@ impl RunningProcess {
             .filter(|_| config.hard_memory_limit)
             .map(|mb| (mb * 1024.0 * 1024.0) as usize);
         let Contained { mut child, pid, #[cfg(windows)] job } =
-            spawn_contained(&enriched, &config.cwd, &env, max_job_bytes)?;
+            spawn_contained(&enriched, &config.cwd, &env, max_job_bytes, run_as)?;
 
         let pid_start_time = crate::proc_table::start_marker(pid);
         info!("[{}] Spawned process (PID: {}, Port: {:?})", config.name, pid, internal_port);
@@ -239,6 +239,40 @@ impl Drop for RunningProcess {
     }
 }
 
+#[cfg(unix)]
+type RunAs = crate::unix_proc::RunAs;
+/// Never constructed: `user` is refused on Windows by `ProjectConfig::validate`.
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+enum RunAs {}
+
+/// Environment and account for an app or hook. The account is looked up on the blocking pool (NSS may
+/// block); HOME / USER / LOGNAME follow it unless the project sets them, so apps don't see root's home.
+async fn launch_env(config: &ProjectConfig) -> std::io::Result<(HashMap<String, String>, Option<RunAs>)> {
+    let mut env = resolved_env(config).await?;
+    let Some(name) = config.user.clone() else {
+        return Ok((env, None));
+    };
+    #[cfg(unix)]
+    {
+        let run_as = tokio::task::spawn_blocking(move || crate::unix_proc::resolve_run_as(&name))
+            .await
+            .map_err(|e| std::io::Error::other(format!("user lookup failed: {}", e)))??;
+        env.entry("HOME".to_string()).or_insert_with(|| run_as.home.to_string_lossy().into_owned());
+        env.entry("USER".to_string()).or_insert_with(|| run_as.name.clone());
+        env.entry("LOGNAME".to_string()).or_insert_with(|| run_as.name.clone());
+        Ok((env, Some(run_as)))
+    }
+    #[cfg(windows)]
+    {
+        let _ = &mut env;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("'user: {}' is only supported on Linux / Unix", name),
+        ))
+    }
+}
+
 /// The app environment; reading `env_file` is file I/O, so it runs on the blocking pool.
 pub(crate) async fn resolved_env(config: &ProjectConfig) -> std::io::Result<HashMap<String, String>> {
     if config.env_file.is_none() {
@@ -257,12 +291,14 @@ fn spawn_contained(
     cwd: &str,
     env: &HashMap<String, String>,
     #[allow(unused_variables)] max_job_bytes: Option<usize>,
+    #[allow(unused_variables)] run_as: Option<RunAs>,
 ) -> std::io::Result<Contained> {
     #[cfg(unix)]
     let mut command = {
         let mut c = Command::new("sh");
         c.arg("-c").arg(cmd);
         c.process_group(0);
+        crate::unix_proc::ChildSetup::new(run_as).apply(&mut c);
         c
     };
     #[cfg(windows)]
@@ -321,9 +357,9 @@ pub async fn run_hook(kind: &str, cmd: &str, config: &ProjectConfig, log: &Share
     info!("[{}] Running {} hook: {}", config.name, kind, cmd);
     log.lock().await.note(&format!("{} hook: {}", kind, cmd)).await;
 
-    let env = resolved_env(config).await.map_err(|e| format!("{} hook: {}", kind, e))?;
-    let Contained { mut child, pid, #[cfg(windows)] job } =
-        spawn_contained(cmd, &config.cwd, &env, None).map_err(|e| format!("{} hook could not start: {}", kind, e))?;
+    let (env, run_as) = launch_env(config).await.map_err(|e| format!("{} hook: {}", kind, e))?;
+    let Contained { mut child, pid, #[cfg(windows)] job } = spawn_contained(cmd, &config.cwd, &env, None, run_as)
+        .map_err(|e| format!("{} hook could not start: {}", kind, e))?;
     // If this future is dropped early (shutdown, cancelled pre_start), the hook's whole group still dies.
     // On Windows, dropping `job` (KILL_ON_JOB_CLOSE) does the same.
     #[cfg(unix)]
@@ -374,7 +410,7 @@ mod windows_tests {
     async fn contained_tree_is_resumed_listed_measured_and_killed() {
         // cmd.exe starts ping.exe: a child only appears if the suspended process was resumed.
         let Contained { mut child, pid, job } =
-            spawn_contained("ping -n 30 127.0.0.1 >NUL", "", &HashMap::new(), None).unwrap();
+            spawn_contained("ping -n 30 127.0.0.1 >NUL", "", &HashMap::new(), None, None).unwrap();
 
         let mut members = Vec::new();
         for _ in 0..50 {
@@ -439,6 +475,49 @@ mod unix_tests {
 
         assert!(marker.exists(), "the worker was killed before its SIGTERM handler finished");
         assert!(!crate::unix_proc::group_alive(instance.pid), "nothing of the group is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_missing_run_as_user_fails_the_start_with_a_clear_error() {
+        let dir = std::env::temp_dir().join(format!("pyn_runner_nouser_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = config("nouser", "true".to_string(), &dir);
+        cfg.user = Some("pyn-no-such-user-for-tests".into());
+        let log = pyn_core::RotatingLog::shared(dir.join("app.log"), 1, 1);
+
+        let err = RunningProcess::spawn(&cfg, None, log).await.err().expect("spawn must fail");
+        assert!(err.to_string().contains("does not exist"), "{}", err);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Needs root (CI runs it in the Linux job only when the tests run as root; `sudo -E cargo test` locally).
+    #[tokio::test]
+    async fn app_and_hooks_run_as_the_configured_user() {
+        if !nix::unistd::geteuid().is_root() {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        let nobody = crate::unix_proc::resolve_run_as("nobody").expect("the 'nobody' account exists");
+        let dir = std::env::temp_dir().join(format!("pyn_runner_runas_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The app cannot write to a root-owned temp dir as nobody: report through the log instead.
+        let mut cfg = config("runas", "echo \"ids=$(id -u):$(id -g) groups=$(id -G) home=$HOME\"".to_string(), &dir);
+        cfg.user = Some("nobody".into());
+        let log_path = dir.join("app.log");
+        let log = pyn_core::RotatingLog::shared(log_path.clone(), 1, 1);
+
+        let instance = RunningProcess::spawn(&cfg, None, log.clone()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), instance.wait_exit()).await.unwrap();
+        run_hook("pre_start", "echo \"hook=$(id -u)\"", &cfg, &log).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let out = std::fs::read_to_string(&log_path).unwrap();
+        let uid = nobody.uid.as_raw();
+        assert!(out.contains(&format!("ids={}:{}", uid, nobody.gid.as_raw())), "{}", out);
+        assert!(!out.contains("groups=0") && !out.contains(" 0 "), "root group kept: {}", out);
+        assert!(out.contains(&format!("home={}", nobody.home.display())), "{}", out);
+        assert!(out.contains(&format!("hook={}", uid)), "{}", out);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

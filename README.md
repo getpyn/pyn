@@ -77,7 +77,7 @@ restart_backoff_seconds: 5           # Initial delay before restarting (seconds)
 restart_backoff_factor: 2.0          # Exponential backoff multiplier
 max_backoff_seconds: 300             # Cap for the restart delay
 max_restarts: 5                      # Consecutive failed restarts before giving up
-min_uptime: 60                       # An instance up this long resets the restart counter
+min_uptime: 60                       # An instance up this long resets the restart counter (minimum 5)
 kill_orphans_on_start: true          # Kill leftovers of this project from a previous daemon run
 
 # 5. Memory Management & Guardian Watchdog
@@ -94,6 +94,7 @@ log_backups: 5                       # Number of rotated backup files to retain 
 
 # 7. Environment Variables
 env_file: .env                       # .env file, relative to cwd
+user: www-data                       # Linux: run the app and its hooks as this account (default: root)
 env:
   NODE_ENV: production
   DEBUG: "false"
@@ -219,6 +220,10 @@ sudo systemctl stop pyn                      # drains and stops every app, then 
 sudo apt remove pyn                          # keeps config, projects and logs (apt purge deletes them)
 ```
 Upgrading with a newer `.deb` restarts the daemon once; apps marked running come back on their own.
+
+The daemon runs as root, and so do apps unless they set `user`. Give every app its own account on a
+server (`pyn add . --user www-data`, or `user:` in its config): anyone who can change a root app's files,
+virtualenv or `.env` can otherwise run code as root.
 
 Other distributions (RHEL, Alpine…): take `pyn-<version>-linux-x86_64.tar.gz` and `pyn.service` from the release:
 ```bash

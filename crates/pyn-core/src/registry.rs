@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{debug, error};
 
 use crate::path::{get_pyn_data_dir, simplify_path};
@@ -27,7 +26,15 @@ impl RegistryManager {
         let lock_path = self.registry_file.with_extension("lock");
         // A shared lock file created by another account may not be writable for us; locking only needs a handle.
         let file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path) {
-            Ok(file) => file,
+            Ok(file) => {
+                // Other operators must be able to open it too. Only the owner may change the mode.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = file.set_permissions(fs::Permissions::from_mode(crate::path::shared_file_mode()));
+                }
+                file
+            }
             Err(e) if e.kind() == ErrorKind::PermissionDenied => File::open(&lock_path)?,
             Err(e) => return Err(e),
         };
@@ -58,27 +65,8 @@ impl RegistryManager {
 
     fn write_locked(&self, map: &HashMap<String, PathBuf>) -> io::Result<()> {
         let json_data = serde_json::to_string_pretty(map)?;
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-        let tmp_path = self.registry_file.with_extension(format!("{}.{}.tmp", std::process::id(), nanos));
-        let written = (|| {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(json_data.as_bytes())?;
-            // Without this, a power loss after the rename can leave an empty registry.
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, &self.registry_file)
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        written?;
-        #[cfg(unix)]
-        if let Some(dir) = self.registry_file.parent() {
-            if let Ok(dir) = File::open(dir) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
+        // Temp file + fsync + rename: a power loss can never leave an empty or half-written registry.
+        crate::fsutil::write_durably(&self.registry_file, json_data.as_bytes())
     }
 
     fn canonical(path: &Path) -> PathBuf {

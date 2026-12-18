@@ -97,6 +97,9 @@ pub struct ProjectConfig {
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub env_file: Option<PathBuf>,
+    /// Unix account the app and its hooks run as (the daemon itself stays root). `None` = the daemon's account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
     #[serde(default)]
     pub pre_start: Option<String>,
     #[serde(default)]
@@ -137,6 +140,15 @@ pub struct ProjectConfig {
 }
 
 fn default_true() -> bool { true }
+
+/// Account names as `useradd` accepts them; numeric-only names are refused because they read as uids.
+fn is_valid_unix_user_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && !name.starts_with('-')
+        && !name.chars().all(|c| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
 fn default_max_backoff() -> u64 { 300 }
 fn default_min_uptime() -> u64 { 60 }
 fn default_stop_timeout() -> u64 { 10 }
@@ -393,6 +405,8 @@ impl ReservedPorts {
 /// Upper bound for every timeout and delay setting: far above any real need, and small enough that
 /// `Instant::now() + Duration::from_secs(value)` can never overflow.
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+/// Shortest `min_uptime`: an instance must stay up this long before its crash counter resets.
+pub const MIN_UPTIME_FLOOR_SECS: u64 = 5;
 /// Rotation walks every backup while it holds the log, so a huge count would stall the app's output.
 pub const MAX_LOG_BACKUPS: u32 = 100;
 const MAX_LOG_MB: u64 = 1_048_576;
@@ -428,7 +442,8 @@ impl ProjectConfig {
             ("hook_timeout", &mut self.hook_timeout, 1, MAX_TIMEOUT_SECS),
             ("restart_backoff_seconds", &mut self.restart_backoff_seconds, 0, MAX_TIMEOUT_SECS),
             ("max_backoff_seconds", &mut self.max_backoff_seconds, 1, MAX_TIMEOUT_SECS),
-            ("min_uptime", &mut self.min_uptime, 0, MAX_TIMEOUT_SECS),
+            // 0 would reset the crash counter on every exit, so a crashing app would be restarted forever.
+            ("min_uptime", &mut self.min_uptime, MIN_UPTIME_FLOOR_SECS, MAX_TIMEOUT_SECS),
             ("max_log_mb", &mut self.max_log_mb, 1, MAX_LOG_MB),
         ] {
             clamp_setting(&mut problems, name, value, min, max);
@@ -487,6 +502,20 @@ impl ProjectConfig {
         }
         if self.restart_backoff_factor.is_nan() || self.restart_backoff_factor < 1.0 {
             return Err("'restart_backoff_factor' must be >= 1.0".to_string());
+        }
+        if let Some(user) = &self.user {
+            if is_docker {
+                return Err("'user' does not apply to docker projects (set the user in the image)".to_string());
+            }
+            if cfg!(windows) {
+                return Err("'user' is only supported on Linux / Unix".to_string());
+            }
+            if !is_valid_unix_user_name(user) {
+                return Err(format!(
+                    "user '{}' is invalid: use a Unix account name (letters, digits, '_', '-', '.', at most 32 characters)",
+                    user
+                ));
+            }
         }
         Ok(())
     }
@@ -598,6 +627,7 @@ impl Default for ProjectConfig {
             log_file: None,
             env: HashMap::new(),
             env_file: None,
+            user: None,
             pre_start: None,
             post_start: None,
             hook_timeout: default_hook_timeout(),
@@ -1200,6 +1230,35 @@ projects:
 
         let raw = ProjectConfig { name: "a".into(), port: Some(1), cmd: Some("x".into()), stop_timeout: u64::MAX, ..ProjectConfig::default() };
         assert!(raw.validate().unwrap_err().contains("stop_timeout"));
+    }
+
+    #[test]
+    fn run_as_user_is_validated() {
+        let base = ProjectConfig { name: "a".into(), port: Some(1), cmd: Some("x".into()), ..ProjectConfig::default() };
+        for bad in ["", "-rf", "1000", "a b", "a;b", "x".repeat(33).as_str()] {
+            let cfg = ProjectConfig { user: Some(bad.to_string()), ..base.clone() };
+            assert!(cfg.validate().is_err(), "accepted user {:?}", bad);
+        }
+        let docker = ProjectConfig { image: Some("nginx".into()), user: Some("www-data".into()), ..base.clone() };
+        assert!(docker.validate().unwrap_err().contains("docker"));
+        let good = ProjectConfig { user: Some("www-data".into()), ..base.clone() };
+        if cfg!(windows) {
+            assert!(good.validate().unwrap_err().contains("Linux"));
+        } else {
+            assert!(good.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn min_uptime_zero_is_raised_to_the_floor() {
+        let mut cfg = project_yaml("  app:
+    cwd: /srv/a
+    port: 3000
+    cmd: a
+    min_uptime: 0
+");
+        cfg.validate_and_normalize();
+        assert_eq!(cfg.projects["app"].min_uptime, MIN_UPTIME_FLOOR_SECS);
     }
 
     #[test]

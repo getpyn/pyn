@@ -2930,6 +2930,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "colored",
+ "libc",
  "pyn-core",
  "pyn-daemon",
  "pyn-ipc",

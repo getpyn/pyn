@@ -28,4 +28,8 @@ windows-sys = { version = "0.52", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", features = ["process", "signal", "resource", "feature"] }
+nix = { version = "0.29", features = ["process", "signal", "resource", "feature", "user"] }
+
+[dev-dependencies]
+# Paused clock for timeout tests (tokio::test(start_paused = true)).
+tokio = { workspace = true, features = ["test-util"] }

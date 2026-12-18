@@ -100,6 +100,23 @@ pub fn unix_data_dir_mode(has_operators_group: bool) -> u32 {
     }
 }
 
+/// Unix mode of data files that operators change from their own CLI (registry, project files, state):
+/// group-writable when the operators group exists. Set explicitly, because the service's umask (0027)
+/// would otherwise strip the group's write bit.
+pub fn unix_shared_file_mode(has_operators_group: bool) -> u32 {
+    if has_operators_group {
+        0o660
+    } else {
+        0o600
+    }
+}
+
+/// `unix_shared_file_mode` for this machine.
+#[cfg(unix)]
+pub fn shared_file_mode() -> u32 {
+    unix_shared_file_mode(unix_acl::operators_gid().is_some())
+}
+
 /// Unix mode of the token file: readable by the operators group when it exists.
 pub fn unix_token_mode(has_operators_group: bool) -> u32 {
     if has_operators_group {
@@ -137,7 +154,7 @@ mod unix_acl {
 
     use super::{unix_data_dir_mode, unix_token_mode, OPERATORS_GROUP_UNIX};
 
-    fn operators_gid() -> Option<nix::unistd::Gid> {
+    pub(super) fn operators_gid() -> Option<nix::unistd::Gid> {
         nix::unistd::Group::from_name(OPERATORS_GROUP_UNIX).ok().flatten().map(|g| g.gid)
     }
 
@@ -367,6 +384,9 @@ pub fn get_default_state_path() -> PathBuf {
 pub fn get_pyn_projects_dir() -> PathBuf {
     let dir = get_pyn_data_dir().join("projects");
     let _ = std::fs::create_dir_all(&dir);
+    // Operators write project files here from their own CLI: same permissions as the data dir, whoever
+    // created the folder (only its owner can change them; for anyone else this does nothing).
+    secure_private_dir(&dir);
     dir
 }
 

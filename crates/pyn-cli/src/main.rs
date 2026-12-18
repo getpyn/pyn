@@ -83,6 +83,11 @@ enum Commands {
         /// Docker container image (alternative to positional target with --docker)
         #[arg(long)]
         image: Option<String>,
+
+        /// Linux account the app and its hooks run as (the daemon stays root). Strongly recommended on
+        /// servers: without it, apps run as root.
+        #[arg(long)]
+        user: Option<String>,
     },
 
     /// Unregister a project from the daemon
@@ -404,11 +409,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             health_check,
             runtime,
             image,
+            user,
         } => {
             let (host, ipc_port, token) = ensure_daemon_running().await?;
 
             // 1. Explicit Docker image mode (--docker or --image)
             if docker || image.is_some() {
+                if user.is_some() {
+                    eprintln!("{} --user does not apply to Docker projects; set the user in the image", "[pyn] ERROR:".red().bold());
+                    std::process::exit(1);
+                }
                 let docker_image = image.or(target).unwrap_or_else(|| {
                     eprintln!(
                         "{} Please specify a Docker image, e.g. {}",
@@ -525,6 +535,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(r) = runtime {
                     proj_cfg.runtime = Some(r);
                 }
+                if user.is_some() {
+                    proj_cfg.user = user;
+                }
                 if proj_cfg.log_file.is_none() {
                     proj_cfg.log_file = Some(get_default_log_dir().join(format!("{}.log", proj_cfg.name)));
                 }
@@ -613,6 +626,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if let Some(h) = health_check {
                 proj_cfg.health_check = h;
+            }
+            if user.is_some() {
+                proj_cfg.user = user;
             }
             if proj_cfg.log_file.is_none() {
                 proj_cfg.log_file = Some(get_default_log_dir().join(format!("{}.log", proj_cfg.name)));
@@ -1493,6 +1509,8 @@ fn print_project_info(info: &ProjectInfoDto) {
     if let Some(ref ef) = info.config.env_file {
         println!("  {:<22} {}", "Env File:", ef.display());
     }
+    #[cfg(unix)]
+    println!("  {:<22} {}", "Runs As:", info.config.user.as_deref().unwrap_or("(daemon account)"));
     if info.config.env.is_empty() {
         println!("  {:<22} (none)", "Environment:");
     } else {

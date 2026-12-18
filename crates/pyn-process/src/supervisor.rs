@@ -180,6 +180,24 @@ struct Slot {
     rt: StdMutex<Runtime>,
 }
 
+/// How long a start/stop/restart/remove request waits for the project's current operation. Without a bound,
+/// a script retrying `pyn restart` during a long `pre_start` queues requests that each hold an IPC slot, until
+/// `pyn list` and the GUI can no longer connect.
+const OPS_REQUEST_WAIT: Duration = Duration::from_secs(15);
+
+impl Slot {
+    /// The operation lock for a client request; waiting is cancel-safe, a running operation is never cut short.
+    async fn lock_for_request(&self, name: &str) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        tokio::time::timeout(OPS_REQUEST_WAIT, self.ops.lock()).await.map_err(|_| {
+            format!(
+                "project '{}' is busy with another start/stop/restart (waited {}s); try again when it has finished",
+                name,
+                OPS_REQUEST_WAIT.as_secs()
+            )
+        })
+    }
+}
+
 impl Slot {
     fn rt(&self) -> MutexGuard<'_, Runtime> {
         self.rt.lock().unwrap_or_else(|p| p.into_inner())
@@ -291,7 +309,7 @@ impl Supervisor {
     /// User-initiated start: a fresh start gets the full `max_restarts` budget again.
     pub async fn start_project(self: &Arc<Self>, name: &str) -> Result<(), String> {
         let slot = self.slot(name)?;
-        let _op = slot.ops.lock().await;
+        let _op = slot.lock_for_request(name).await?;
         slot.rt().crash_count = 0;
         self.start_locked(name, &slot, None, false).await
     }
@@ -316,14 +334,14 @@ impl Supervisor {
     /// has no proxy, `graceful_restart: false`, or `force`).
     pub async fn restart_project(self: &Arc<Self>, name: &str, force: bool, image_override: Option<&str>) -> Result<(), String> {
         let slot = self.slot(name)?;
-        let _op = slot.ops.lock().await;
+        let _op = slot.lock_for_request(name).await?;
         slot.rt().crash_count = 0;
         self.restart_locked(name, &slot, force, image_override).await
     }
 
     pub async fn stop_project(&self, name: &str) -> Result<(), String> {
         let slot = self.slot(name)?;
-        let _op = slot.ops.lock().await;
+        let _op = slot.lock_for_request(name).await?;
         // Persist "stopped" before the process goes away, so nothing restarts it.
         self.state_manager.set_target_state(name, TargetState::Stopped).await;
         self.stop_locked(name, &slot, false).await;
@@ -401,6 +419,8 @@ impl Supervisor {
 
     pub async fn remove_project(&self, name: &str) -> Result<(), String> {
         let slot = self.slot(name)?;
+        // Unbounded on purpose: `/remove` has already unregistered the project, so giving up here would leave
+        // it running without a registry entry.
         let _op = slot.ops.lock().await;
         self.state_manager.set_target_state(name, TargetState::Stopped).await;
         self.stop_locked(name, &slot, false).await;
@@ -1356,6 +1376,18 @@ mod tests {
         Runtime::new(config)
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_request_gives_up_on_a_busy_project_instead_of_queueing() {
+        let slot = Slot { ops: AsyncMutex::new(()), rt: StdMutex::new(runtime_with_limit(100.0)) };
+        let running_operation = slot.ops.lock().await;
+
+        let err = slot.lock_for_request("app").await.unwrap_err();
+        assert!(err.contains("busy"), "{}", err);
+
+        drop(running_operation);
+        assert!(slot.lock_for_request("app").await.is_ok());
+    }
+
     #[test]
     fn guardian_is_off_without_a_limit() {
         let mut rt = runtime_with_limit(100.0);
@@ -1427,15 +1459,35 @@ mod tests {
     /// A public port for a test project, outside the OS ephemeral ranges (Linux 32768+, Windows 49152+):
     /// a port from `bind(0)` can be taken again by any parallel test's outgoing connection before the
     /// proxy binds it.
+    ///
+    /// On Unix, free means nothing accepts connections there; it is probed by connecting, never by binding:
+    /// a child that a parallel test forks at that moment holds a copy of every open socket until its exec,
+    /// so a probe listener could still occupy the port when the proxy binds it ("Address already in use").
     pub(super) fn public_port(sup: &Supervisor) -> u16 {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         loop {
             let offset = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let port = 23_000 + (std::process::id().wrapping_mul(7).wrapping_add(offset) % 6_000) as u16;
-            if sup.reserved_ports.check_public_port(port).is_ok() && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            if sup.reserved_ports.check_public_port(port).is_ok() && nothing_listens_on(port) {
                 return port;
             }
         }
+    }
+
+    #[cfg(unix)]
+    fn nothing_listens_on(port: u16) -> bool {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        matches!(
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused
+        )
+    }
+
+    /// Windows has no fork and std's sockets are not inheritable, so a bind probe is safe there; a connect
+    /// probe would not be (a refused localhost connect takes ~2 s because Windows retries the SYN).
+    #[cfg(windows)]
+    fn nothing_listens_on(port: u16) -> bool {
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
     }
 
     /// A proxied project whose process exits at once: every start fails. `exit 1` works in sh and cmd.exe.

@@ -195,7 +195,7 @@ impl ProjectSettingsDialog {
                     ui.add(egui::DragValue::new(&mut c.restart_backoff_factor).speed(0.1).clamp_range(1.0..=10.0));
                     ui.end_row();
                     number(ui, "Longest wait", &mut c.max_backoff_seconds, 1..=86_400, " s");
-                    number(ui, "Stable after", &mut c.min_uptime, 0..=86_400, " s up");
+                    number(ui, "Stable after", &mut c.min_uptime, pyn_core::config::MIN_UPTIME_FLOOR_SECS..=86_400, " s up");
                     number(ui, "Stop grace period", &mut c.stop_timeout, 0..=3600, " s");
                 });
             });

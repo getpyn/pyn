@@ -100,10 +100,19 @@ impl RotatingLog {
         let mut options = tokio::fs::OpenOptions::new();
         options.create(true).append(true);
         // App output often contains secrets: owner and operators group only (the log dir is setgid to it).
+        // The daemon runs as root and `log_file` may point into a folder other users can write: never follow
+        // a planted symlink, and never block on a planted FIFO (O_NONBLOCK makes opening one fail instead).
         #[cfg(unix)]
-        options.mode(0o640);
+        options.mode(0o640).custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
         let file = options.open(&self.path).await?;
-        self.size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{:?} is not a regular file; refusing to write the log there", self.path),
+            ));
+        }
+        self.size = metadata.len();
         self.file = Some(file);
         Ok(())
     }
