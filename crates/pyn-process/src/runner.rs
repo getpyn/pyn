@@ -422,16 +422,19 @@ mod unix_tests {
         let _ = std::fs::remove_file(&marker);
         // The outer shell (group leader) dies on SIGTERM at once; the worker needs ~1s of clean shutdown,
         // like gunicorn or celery behind `source venv/bin/activate && ...`.
-        let worker = format!(
-            "trap 'sleep 1; echo ok > \"{}\"; exit 0' TERM; while :; do sleep 0.1; done",
-            marker.display()
-        );
-        let cmd = format!("sh -c '{}'; true", worker.replace('\'', "'\''"));
+        let script = dir.join("worker.sh");
+        std::fs::write(
+            &script,
+            format!("trap 'sleep 1; echo ok > \"{}\"; exit 0' TERM\nwhile :; do sleep 0.1; done\n", marker.display()),
+        )
+        .unwrap();
+        let cmd = format!("sh \"{}\"; true", script.display());
         let cfg = config("stopwrap", cmd, &dir);
         let log = pyn_core::RotatingLog::shared(dir.join("app.log"), 1, 1);
 
         let instance = RunningProcess::spawn(&cfg, None, log).await.unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!instance.has_exited(), "the worker should still be running before the stop");
         instance.terminate(10).await;
 
         assert!(marker.exists(), "the worker was killed before its SIGTERM handler finished");
@@ -443,12 +446,15 @@ mod unix_tests {
     async fn stop_kills_a_group_that_ignores_sigterm_after_the_timeout() {
         let dir = std::env::temp_dir().join(format!("pyn_runner_kill_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let cmd = "sh -c 'trap \"\" TERM; while :; do sleep 0.1; done'; true".to_string();
+        let script = dir.join("stubborn.sh");
+        std::fs::write(&script, "trap '' TERM\nwhile :; do sleep 0.1; done\n").unwrap();
+        let cmd = format!("sh \"{}\"; true", script.display());
         let cfg = config("stopkill", cmd, &dir);
         let log = pyn_core::RotatingLog::shared(dir.join("app.log"), 1, 1);
 
         let instance = RunningProcess::spawn(&cfg, None, log).await.unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!instance.has_exited(), "the worker should still be running before the stop");
         let started = std::time::Instant::now();
         instance.terminate(1).await;
 
