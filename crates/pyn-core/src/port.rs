@@ -67,13 +67,15 @@ impl PortAllocator {
             .iter()
             .all(|host| TcpListener::bind((*host, port)).is_ok());
         // An app bound only to [::1] (e.g. Node listening on "localhost") also owns the port. Hosts
-        // without IPv6 fail this bind with another error, which must not mark every port as taken.
+        // without IPv6 fail this bind with another error, which must not mark every port as taken; "access
+        // denied" is a listener holding the port exclusively (Windows SO_EXCLUSIVEADDRUSE), so it is taken.
         let ipv6_free = match TcpListener::bind(("::1", port)) {
             Ok(_) => true,
-            Err(e) => e.kind() != std::io::ErrorKind::AddrInUse,
+            Err(e) => !matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied),
         };
-        ipv4_free && ipv6_free
+        ipv4_free && ipv6_free && !listed_as_listening(port)
     }
+
 
     /// Never use this port (e.g. a project's public port added after startup).
     pub fn exclude(&self, port: u16) {
@@ -129,9 +131,33 @@ impl PortAllocator {
     }
 }
 
+/// Windows: a listener on any address (including `[::]` only) makes the port unusable, whatever socket options
+/// it was opened with; bind probes can miss it (see `crate::listeners`). Other platforms: the bind probes are
+/// authoritative.
+#[cfg(windows)]
+fn listed_as_listening(port: u16) -> bool {
+    crate::listeners::listening_ports().is_some_and(|ports| ports.contains(&port))
+}
+
+#[cfg(not(windows))]
+fn listed_as_listening(_port: u16) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What made the GitHub Windows runner hand out a port a system service listened on: a listener on the
+    /// IPv6 wildcard only. A health probe to [::1] would reach it, so the port must count as taken.
+    #[test]
+    fn a_port_held_only_by_an_ipv6_wildcard_listener_is_taken() {
+        let Ok(listener) = TcpListener::bind("[::]:0") else {
+            return; // no IPv6 on this host
+        };
+        let port = listener.local_addr().unwrap().port();
+        assert!(!PortAllocator::is_port_free(port), "port {} is held by [::]", port);
+    }
 
     /// A free block of 3 ports. Each test passes its own `base`, so tests running in parallel never
     /// probe the same ports.
